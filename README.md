@@ -41,3 +41,14 @@ It reads `runs/phase1/preflight.json` and writes checkpoints plus a completed ma
 ```
 
 Checkpoint loading uses `TrialRNN(input_size, bottleneck_width, output_size)` followed by `load_state_dict(torch.load(path, map_location="cpu", weights_only=True))`; call `encode(x, lengths)` to obtain the bottleneck sequence.
+
+Run the Phase 3 frozen-encoder readouts for all six Day-K sessions:
+
+```sh
+/mnt/projects/second_stunt/gpfa-from-scratch/.venv/bin/python -m jango_rnn.phase3 \
+  --preflight runs/phase1/preflight.json \
+  --day0-manifest runs/phase2-day0/manifest.json \
+  --output-dir runs/phase3
+```
+
+Use `--sessions Jango_20151102_001` for a single-session smoke run. The CLI validates the Phase 2 cells and checkpoints, fits Day-0 readouts and spike baselines, saves zero-shot and 30-epoch held-in calibrated readouts plus bidirectional latent probes, then writes `manifest.json` when all requested cells finish. Experiment artifacts stay under ignored `runs/`.
