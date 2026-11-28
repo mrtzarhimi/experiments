@@ -26,10 +26,18 @@ JANGO_DATA_ROOT=/mnt/projects/second_stunt/spike_datasets/data/real/jango \
 
 The command writes `runs/phase1/preflight.json` (ignored by Git). Override paths with `--spike-datasets`, `--data-root`, and `--run-dir`. It plans 20 ms trial bins and grouped 3×2 nested folds with split seed 42 and no augmentation; preflight reads only inner held-in data.
 
-Run the reduced Phase 2 Day-0 smoke check (one inner fold, width 4, seed 42, one epoch per arm) with:
+Run the Phase 2 Day-0 nested fit with defaults of all three outer folds, widths 4/8/16, five seeds, both arms, and 100 candidate epochs:
 
 ```sh
 /mnt/projects/second_stunt/gpfa-from-scratch/.venv/bin/python -m jango_rnn.training
 ```
 
-It reads `runs/phase1/preflight.json` and writes model states and provenance under ignored `runs/phase2-smoke/`.
+It reads `runs/phase1/preflight.json` and writes checkpoints plus a completed manifest under ignored `runs/phase2-day0/`. For a reduced two-epoch smoke run covering both inner folds and refitting both arms:
+
+```sh
+/mnt/projects/second_stunt/gpfa-from-scratch/.venv/bin/python -m jango_rnn.training \
+  --outer-folds 0 --widths 4 --seeds 42 --candidate-epochs 2 \
+  --run-dir runs/phase2-nested-smoke
+```
+
+Checkpoint loading uses `TrialRNN(input_size, bottleneck_width, output_size)` followed by `load_state_dict(torch.load(path, map_location="cpu", weights_only=True))`; call `encode(x, lengths)` to obtain the bottleneck sequence.
