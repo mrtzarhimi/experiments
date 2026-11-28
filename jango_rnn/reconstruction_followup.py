@@ -277,7 +277,7 @@ def combine_cell_manifests(manifest_paths, output_manifest: Path):
 
 def build_parser():
     p = argparse.ArgumentParser()
-    p.add_argument("--mode", choices=("pilot", "pilot-extension", "combine-pilot", "use-existing-pilot", "combine-manifests", "screen", "fit", "fit-and-merge"), required=True)
+    p.add_argument("--mode", choices=("pilot", "pilot-extension", "combine-pilot", "use-existing-pilot", "combine-manifests", "merge-behavior", "screen", "fit", "fit-and-merge"), required=True)
     p.add_argument("--repo-root", type=Path, default=Path.cwd(),
                    help="repository checkout root; relative artifact paths resolve here")
     p.add_argument("--preflight", type=Path)
@@ -290,6 +290,11 @@ def build_parser():
     p.add_argument("--output", type=Path)
     p.add_argument("--extended-epochs", type=int, default=200)
     p.add_argument("--candidate-epochs", type=int, default=200)
+    p.add_argument("--outer-folds", type=int, nargs="+")
+    p.add_argument("--widths", type=int, nargs="+")
+    p.add_argument("--seeds", type=int, nargs="+")
+    p.add_argument("--reconstruction-manifest", type=Path,
+                   help="completed reconstruction manifest for merge-behavior")
     p.add_argument("--manifests", nargs="+", type=Path)
     return p
 
@@ -339,11 +344,21 @@ def main():
             p.error("--manifests is required for combine-manifests")
         result = combine_cell_manifests(manifests, output / "manifest.json")
         print(f"Combined {len(result['cells'])} cells: {output / 'manifest.json'}")
+    elif args.mode == "merge-behavior":
+        if args.reconstruction_manifest is None:
+            p.error("--reconstruction-manifest is required for merge-behavior")
+        reconstruction_manifest = _resolve_path(repo_root, args.reconstruction_manifest,
+                                                args.reconstruction_manifest)
+        result = merge_behavior_manifest(reconstruction_manifest, behavior_manifest,
+                                         output / "manifest.json")
+        print(f"Merged {len(result['cells'])} paired cells: {output / 'manifest.json'}")
     else:
-        seeds = [42] if args.mode == "screen" else SEEDS
+        outer_folds = args.outer_folds if args.outer_folds is not None else (0, 1, 2)
+        widths = args.widths if args.widths is not None else WIDTHS
+        seeds = args.seeds if args.seeds is not None else ([42] if args.mode == "screen" else SEEDS)
         result = fit_day0(preflight, data_root, package_root,
             output / ("seed42-screen" if args.mode == "screen" else "reconstruction-fit"),
-            (0, 1, 2), WIDTHS, seeds, args.candidate_epochs, ("reconstruction",), True)
+            outer_folds, widths, seeds, args.candidate_epochs, ("reconstruction",), True)
         if args.mode == "fit-and-merge":
             merge_behavior_manifest(output / "reconstruction-fit" / "manifest.json",
                 behavior_manifest, output / "manifest.json")

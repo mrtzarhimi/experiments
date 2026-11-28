@@ -140,9 +140,13 @@ def test_reconstruction_followup_cli_exposes_cloud_input_and_output_paths(tmp_pa
         "--data-root", str(tmp_path / "data"),
         "--behavior-manifest", str(tmp_path / "behavior.json"),
         "--output", str(tmp_path / "artifacts"),
+        "--outer-folds", "1", "--widths", "8", "--seeds", "135",
     ])
     assert args.repo_root == tmp_path / "repo"
     assert args.spike_datasets == tmp_path / "spike_datasets"
     assert args.data_root == tmp_path / "data"
     assert args.behavior_manifest == tmp_path / "behavior.json"
     assert args.output == tmp_path / "artifacts"
+    assert args.outer_folds == [1]
+    assert args.widths == [8]
+    assert args.seeds == [135]
