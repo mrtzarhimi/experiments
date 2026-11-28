@@ -52,3 +52,13 @@ Run the Phase 3 frozen-encoder readouts for all six Day-K sessions:
 ```
 
 Use `--sessions Jango_20151102_001` for a single-session smoke run. The CLI validates the Phase 2 cells and checkpoints, fits Day-0 readouts and spike baselines, saves zero-shot and 30-epoch held-in calibrated readouts plus bidirectional latent probes, then writes `manifest.json` when all requested cells finish. Experiment artifacts stay under ignored `runs/`.
+
+Score a completed Phase 3 study using the saved encoders, readouts, and probes only:
+
+```sh
+/mnt/projects/second_stunt/gpfa-from-scratch/.venv/bin/python -m jango_rnn.scoring \
+  --phase3-manifest runs/phase3/manifest.json \
+  --output-dir runs/phase4
+```
+
+The scorer validates the manifests, recording hashes, split identities, checkpoints, and fit artifacts before requesting held-out bins through `Experiment.score`. It writes fold-level CSV and JSON plus a Markdown summary under the ignored output directory. For a smoke label, add `--label smoke`; use `--data-root` or `--spike-datasets` to override the default local paths.
