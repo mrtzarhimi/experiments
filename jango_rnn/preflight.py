@@ -22,13 +22,21 @@ def validate_disjoint(left, right):
         raise ValueError(f"split roles overlap: {sorted(overlap)}")
 
 
-def trial_slices(block_bounds):
-    """Map planned half-open raw bounds to contiguous flattened-block slices."""
+def trial_slices(block_bounds, spans_per_block=None):
+    """Map planned blocks to flattened binned-row slices.
+
+    ``block_bounds`` are raw half-open bounds for compatibility; when supplied,
+    ``spans_per_block`` gives the authoritative number of binned rows per block.
+    """
     out, offset = [], 0
-    for start, stop in block_bounds:
+    if spans_per_block is not None and len(spans_per_block) != len(block_bounds):
+        raise ValueError("one span count is required per trial block")
+    for index, (start, stop) in enumerate(block_bounds):
         if stop <= start:
             raise ValueError("trial block must be nonempty")
-        n = stop - start
+        n = stop - start if spans_per_block is None else spans_per_block[index]
+        if type(n) is not int or n <= 0:
+            raise ValueError("each block must contain a positive number of bins")
         out.append(slice(offset, offset + n))
         offset += n
     return tuple(out)
