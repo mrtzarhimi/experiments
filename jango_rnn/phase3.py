@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
-from .training import TrialRNN
+from .training import TrialRNN, estimate_spike_rates
 
 ARMS = ("reconstruction", "behavior")
 DAYK_DEFAULT = (
@@ -328,13 +328,12 @@ def fit_readouts(preflight_path: Path, day0_manifest_path: Path, output: Path,
         blocks0 = _read_heldin(exp0, source0, read_span, unit_ids, meta0.unit_ids)
         readouts, force_scaler, encoders0, latents0, _, _ = _readouts_for_day0(blocks0, cell)
         # Simple Day-0 constant-rate spike baseline, in fixed electrode order.
-        counts0 = [np.asarray(b.counts, dtype=np.float64) for b in blocks0]
-        baseline = np.concatenate(counts0).mean(axis=0)
+        baseline, baseline_log = estimate_spike_rates(blocks0)
         base = Path("day0") / f"fold-{fold:02d}" / f"width-{cell['width']}" / f"seed-{cell['seed']}"
         _save_arrays(output / base / "readouts.npz", **{
             f"{arm}_{key}": val for arm, data in readouts.items() for key, val in data.items()
         }, force_mean=force_scaler["mean"], force_std=force_scaler["std"],
-            spike_mean_count=baseline, spike_log_rate=np.log(np.maximum(baseline, 1e-12)))
+            spike_mean_count=baseline, spike_log_rate=baseline_log)
         day0_artifact = (base / "readouts.npz").as_posix()
         probe0 = {"reconstruction_to_behavior": _jsonable_probe(
             fit_whitened_probe(_flatten(latents0["reconstruction"]),

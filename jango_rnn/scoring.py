@@ -10,6 +10,7 @@ import sys
 
 import numpy as np
 import torch
+from scipy.special import gammaln
 from torch.nn.utils.rnn import pad_sequence
 
 from .phase3 import ARMS, _load_model, _sha256, validate_day0_manifest
@@ -289,8 +290,46 @@ def _decode_flat(model, counts, lengths):
 
 
 def _poisson(counts, log_rate):
-    lr = np.clip(log_rate, -12, 12)
-    return float((np.exp(lr) - counts * lr).mean())
+    y = np.asarray(counts, dtype=np.float64)
+    lr = np.clip(np.asarray(log_rate, dtype=np.float64), -12, 12)
+    return float((np.exp(lr) - y * lr + gammaln(y + 1)).mean())
+
+
+def poisson_sufficient(counts, model_log_rate, baseline_log_rate):
+    """Full Poisson NLL and expected-count squared error on identical entries."""
+    y = np.asarray(counts, dtype=np.float64)
+    model_lr = np.broadcast_to(np.asarray(model_log_rate, dtype=np.float64), y.shape)
+    base_lr = np.broadcast_to(np.asarray(baseline_log_rate, dtype=np.float64), y.shape)
+    if y.ndim != 2 or not np.isfinite(y).all() or np.any(y < 0):
+        raise ValueError("counts must be a finite nonnegative electrode-bin matrix")
+    mlr, blr = np.clip(model_lr, -12, 12), np.clip(base_lr, -12, 12)
+    model_expected, base_expected = np.exp(mlr), np.exp(blr)
+    constant = gammaln(y + 1)
+    model_nll = np.exp(mlr) - y * mlr + constant
+    base_nll = np.exp(blr) - y * blr + constant
+    model_sq, base_sq = (model_expected-y)**2, (base_expected-y)**2
+    def summarize(nll, sq):
+        return {"summed_nll": float(nll.sum()), "summed_squared_error": float(sq.sum()),
+                "entry_count": int(y.size), "nll_per_entry": float(nll.mean()),
+                "rmse": float(np.sqrt(sq.mean())),
+                "per_electrode": [{"summed_nll": float(nll[:, i].sum()),
+                    "summed_squared_error": float(sq[:, i].sum()),
+                    "entry_count": int(len(y)), "nll_per_entry": float(nll[:, i].mean()),
+                    "rmse": float(np.sqrt(sq[:, i].mean()))} for i in range(y.shape[1])],
+                "wins_by_electrode_nll": int(np.sum(nll.sum(axis=0) < base_nll.sum(axis=0)))}
+    m, b = summarize(model_nll, model_sq), summarize(base_nll, base_sq)
+    return m, b
+
+
+def poisson_csv_sufficient_fields(poisson):
+    """Return fold-level sufficient statistics needed to pool CSV rows."""
+    return {
+        "model_summed_nll": poisson["model"]["summed_nll"],
+        "baseline_summed_nll": poisson["constant_rate"]["summed_nll"],
+        "model_summed_squared_error": poisson["model"]["summed_squared_error"],
+        "baseline_summed_squared_error": poisson["constant_rate"]["summed_squared_error"],
+        "entry_count": poisson["model"]["entry_count"],
+    }
 
 
 def mask_both(mask, target):
@@ -408,11 +447,16 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                 force_predictions[arm] = pred
                 if arm == "reconstruction":
                     log_rate = _decode_flat(model, counts, d0lengths)
-                    observed = np.ones_like(counts, dtype=bool)
-                    model_loss = _poisson(counts[observed], log_rate[observed])
-                    baseline_loss = _poisson(counts[observed], np.broadcast_to(d0["spike_log_rate"], counts.shape)[observed])
-                    result["poisson"] = {"model": model_loss, "constant_rate": baseline_loss,
-                                          "model_minus_constant_rate": model_loss - baseline_loss}
+                    model_score, baseline_score = poisson_sufficient(
+                        counts, log_rate, d0["spike_log_rate"])
+                    model_loss = _poisson(counts, log_rate)
+                    baseline_loss = _poisson(counts, d0["spike_log_rate"])
+                    result["poisson"] = {"model": model_score, "constant_rate": baseline_score,
+                        "model_nll_per_entry": model_loss, "constant_rate_nll_per_entry": baseline_loss,
+                        "model_minus_baseline_nll": model_score["summed_nll"] - baseline_score["summed_nll"],
+                        "model_minus_baseline_rmse": model_score["rmse"] - baseline_score["rmse"],
+                        "model_wins_nll": model_score["summed_nll"] < baseline_score["summed_nll"],
+                        "model_wins_rmse": model_score["summed_squared_error"] < baseline_score["summed_squared_error"]}
             force_results, paired = paired_force_metrics(
                 clean.targets, clean.target_mask, force_predictions,
                 f"{day0}/fold-{fold}/width-{width}/seed-{seed}")
@@ -469,11 +513,16 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
             outputs["_predictions"] = force_predictions
             log_rate = _decode_flat(_load_model(d0cell["checkpoints"]["reconstruction"], "reconstruction"),
                                     counts, lengths)
-            observed = np.ones_like(counts, dtype=bool)
-            model_loss = _poisson(counts[observed], log_rate[observed])
-            baseline_loss = _poisson(counts[observed], np.broadcast_to(d0["spike_log_rate"], counts.shape)[observed])
-            outputs["poisson"] = {"model": model_loss, "constant_rate": baseline_loss,
-                                  "model_minus_constant_rate": model_loss - baseline_loss}
+            model_score, baseline_score = poisson_sufficient(
+                counts, log_rate, d0["spike_log_rate"])
+            model_loss = _poisson(counts, log_rate)
+            baseline_loss = _poisson(counts, d0["spike_log_rate"])
+            outputs["poisson"] = {"model": model_score, "constant_rate": baseline_score,
+                "model_nll_per_entry": model_loss, "constant_rate_nll_per_entry": baseline_loss,
+                "model_minus_baseline_nll": model_score["summed_nll"] - baseline_score["summed_nll"],
+                "model_minus_baseline_rmse": model_score["rmse"] - baseline_score["rmse"],
+                "model_wins_nll": model_score["summed_nll"] < baseline_score["summed_nll"],
+                "model_wins_rmse": model_score["summed_squared_error"] < baseline_score["summed_squared_error"]}
             outputs["_latent_sufficient"] = {direction: value.pop("_sufficient")
                 for direction, value in (("reconstruction_to_behavior", outputs["reconstruction_to_behavior"]),
                                          ("behavior_to_reconstruction", outputs["behavior_to_reconstruction"]))}
@@ -562,10 +611,11 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
             flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
                          "width": row["width"], "seed": row["seed"], "day": day,
                          "condition": "reconstruction_poisson", "n_rows": None,
-                         "metric": "model_minus_constant_rate", "estimate": poisson["model_minus_constant_rate"],
+                         "metric": "model_minus_baseline_nll_per_entry", "estimate": poisson["model_minus_baseline_nll"] / poisson["model"]["entry_count"],
                          "variance_weighted_r2": None, "axis0_r2": None, "axis1_r2": None,
                          "rank": None, "effective_dimensionality": None,
-                         "model_loss": poisson["model"], "constant_rate_loss": poisson["constant_rate"]})
+                         "model_loss": poisson["model_nll_per_entry"], "constant_rate_loss": poisson["constant_rate_nll_per_entry"],
+                         **poisson_csv_sufficient_fields(poisson)})
         if day == "day0":
             comparisons = [("reconstruction_minus_behavior_gap",
                             row.get("reconstruction_minus_behavior_gap"))]
@@ -583,10 +633,65 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                              "axis1_r2": None, "rank": None, "effective_dimensionality": None,
                              "model_loss": None, "constant_rate_loss": None})
     with (output_dir / "folds.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(flat[0]) if flat else
-                                ["session", "outer_fold", "width", "seed", "day", "condition", "n_rows", "metric", "estimate", "variance_weighted_r2", "axis0_r2", "axis1_r2", "rank", "effective_dimensionality", "model_loss", "constant_rate_loss"])
+        fieldnames = list(flat[0]) if flat else []
+        for field in ("session", "outer_fold", "width", "seed", "day", "condition", "n_rows",
+                      "metric", "estimate", "variance_weighted_r2", "axis0_r2", "axis1_r2",
+                      "rank", "effective_dimensionality", "model_loss", "constant_rate_loss",
+                      "model_summed_nll", "baseline_summed_nll", "model_summed_squared_error",
+                      "baseline_summed_squared_error", "entry_count"):
+            if field not in fieldnames:
+                fieldnames.append(field)
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader(); writer.writerows(flat)
     pooled_report = {}
+    reconstruction_groups = {}
+    for day, rows in (("day0", day0_rows), ("dayk", dayk_rows)):
+        for row in rows:
+            p = row.get("poisson")
+            if p is None:
+                continue
+            key = (row["width"], row["seed"], day, row["session"])
+            reconstruction_groups.setdefault(key, []).append(p)
+    for (width, seed, day, session_key), folds in reconstruction_groups.items():
+        entry = {}
+        for name in ("model", "constant_rate"):
+            nll = sum(f[name]["summed_nll"] for f in folds)
+            sq = sum(f[name]["summed_squared_error"] for f in folds)
+            count = sum(f[name]["entry_count"] for f in folds)
+            entry[name] = {"summed_nll": nll, "summed_squared_error": sq,
+                           "entry_count": count, "nll_per_entry": nll / count,
+                           "rmse": float(np.sqrt(sq / count))}
+        entry["model_minus_baseline_nll_per_entry"] = entry["model"]["nll_per_entry"] - entry["constant_rate"]["nll_per_entry"]
+        entry["model_minus_baseline_rmse"] = entry["model"]["rmse"] - entry["constant_rate"]["rmse"]
+        entry["model_win_folds"] = sum(bool(f["model_wins_nll"]) for f in folds)
+        entry["model_rmse_win_folds"] = sum(bool(f["model_wins_rmse"]) for f in folds)
+        entry["folds"] = len(folds)
+        per_electrode = []
+        for electrode in range(len(folds[0]["model"]["per_electrode"])):
+            e = {}
+            for name in ("model", "constant_rate"):
+                nll = sum(f[name]["per_electrode"][electrode]["summed_nll"] for f in folds)
+                sq = sum(f[name]["per_electrode"][electrode]["summed_squared_error"] for f in folds)
+                count = sum(f[name]["per_electrode"][electrode]["entry_count"] for f in folds)
+                e[name] = {"summed_nll": nll, "summed_squared_error": sq,
+                           "entry_count": count, "nll_per_entry": nll / count,
+                           "rmse": float(np.sqrt(sq / count))}
+            e["model_wins_nll"] = e["model"]["summed_nll"] < e["constant_rate"]["summed_nll"]
+            e["model_wins_rmse"] = e["model"]["summed_squared_error"] < e["constant_rate"]["summed_squared_error"]
+            per_electrode.append(e)
+        entry["per_electrode"] = per_electrode
+        pooled_report[f"width-{width}/seed-{seed}/{day}/reconstruction_poisson/{session_key}"] = entry
+    recon_seed_groups = {}
+    for key, value in list(pooled_report.items()):
+        if "/reconstruction_poisson/" in key:
+            head, session_key = key.rsplit("/", 1)
+            width_part, seed_rest = head.split("/seed-", 1)
+            seed, day, _ = seed_rest.split("/", 2)
+            recon_seed_groups.setdefault((width_part, day, session_key), []).append((int(seed), value))
+    for (width_part, day, session_key), entries in recon_seed_groups.items():
+        for metric in ("model_minus_baseline_nll_per_entry", "model_minus_baseline_rmse"):
+            stats = estimate_summary([v[metric] for _, v in entries])
+            pooled_report[f"{width_part}/seed_variability/{day}/reconstruction_poisson/{session_key}/{metric}"] = stats
     for (width, seed, day, condition, session_key), (ys, ps) in pooled_samples.items():
         y = np.concatenate([a for a in ys if len(a)], axis=0) if any(len(a) for a in ys) else np.empty((0, 2))
         p = np.concatenate([a for a in ps if len(a)], axis=0) if any(len(a) for a in ps) else np.empty((0, 2))
@@ -698,6 +803,18 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
               "## Estimates by width", ""]
     for width_part in widths:
         report.extend([f"### {width_part}", ""])
+        report.append("**Day-0 reconstruction quality (full Poisson NLL and expected-count RMSE per electrode-bin)**")
+        for key, value in sorted(pooled_report.items()):
+            if key.startswith(width_part + "/seed-") and "/day0/reconstruction_poisson/" in key:
+                seed = key.split("/seed-")[1].split("/")[0]
+                report.append(f"- seed {seed}: model NLL {fmt(value['model']['nll_per_entry'])}, "
+                              f"baseline NLL {fmt(value['constant_rate']['nll_per_entry'])}; "
+                              f"model RMSE {fmt(value['model']['rmse'])}, "
+                              f"baseline RMSE {fmt(value['constant_rate']['rmse'])}; "
+                              f"NLL wins in {value['model_win_folds']}/{value['folds']} folds, "
+                              f"RMSE wins in {value['model_rmse_win_folds']}/{value['folds']} folds")
+        report.append("Day-K uses the same fixed Day-0 spike baseline on the corresponding shared electrodes.")
+        report.append("")
         for day, conditions in (("day0", ("reconstruction", "behavior")),
                                 ("dayk", ("reconstruction_zero", "behavior_zero",
                                           "reconstruction_adapted", "behavior_adapted"))):

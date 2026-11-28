@@ -7,11 +7,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.special import gammaln
 
 from jango_rnn.phase3 import fit_whitened_probe
 from jango_rnn.scoring import (force_metrics, latent_metrics, paired_force_metrics,
     paired_force_masks_agree, aggregate_latent_sessions, estimate_summary,
-    pool_latent_sufficient, score_day0_once, score_study, validate_phase3_contract)
+    pool_latent_sufficient, score_day0_once, score_study, validate_phase3_contract,
+    poisson_sufficient, poisson_csv_sufficient_fields, _poisson)
 
 
 def test_latent_directions_are_scored_independently_on_synthetic_asymmetric_spaces():
@@ -98,6 +100,40 @@ def test_force_metrics_uses_only_rows_with_both_axes_observed():
     assert result["n_rows"] == 3
     assert result["per_axis_r2"] == pytest.approx([0.5, 0.5])
     assert result["variance_weighted_r2"] == pytest.approx(0.5)
+
+
+def test_poisson_sufficient_uses_full_nll_expected_count_rmse_and_common_entries():
+    counts = np.array([[0., 1.], [2., 0.]])
+    model_log = np.log(np.array([[0.5, 1.], [1.5, 0.25]]))
+    baseline_log = np.log(np.array([[0.5, 1.], [1.5, 0.25]]))
+    model, baseline = poisson_sufficient(counts, model_log, baseline_log)
+    assert model["entry_count"] == baseline["entry_count"] == 4
+    assert model["summed_nll"] == pytest.approx(baseline["summed_nll"])
+    assert model["summed_squared_error"] == pytest.approx(baseline["summed_squared_error"])
+    assert model["rmse"] == pytest.approx(np.sqrt(model["summed_squared_error"] / 4))
+    assert model["nll_per_entry"] == pytest.approx(model["summed_nll"] / 4)
+    expected = np.exp(model_log) - counts * model_log + gammaln(counts + 1)
+    assert model["summed_nll"] == pytest.approx(expected.sum())
+
+
+def test_poisson_csv_fields_export_poolable_sufficient_statistics():
+    counts = np.array([[0., 1.], [2., 0.]])
+    model_log = np.log(np.array([[0.5, 1.], [1.5, 0.25]]))
+    baseline_log = np.log(np.array([0.5, 1.]))
+    model, baseline = poisson_sufficient(counts, model_log, baseline_log)
+    fields = poisson_csv_sufficient_fields({"model": model, "constant_rate": baseline})
+    assert fields["model_summed_nll"] == pytest.approx(model["summed_nll"])
+    assert fields["baseline_summed_nll"] == pytest.approx(baseline["summed_nll"])
+    assert fields["model_summed_squared_error"] == pytest.approx(model["summed_squared_error"])
+    assert fields["baseline_summed_squared_error"] == pytest.approx(baseline["summed_squared_error"])
+    assert fields["entry_count"] == model["entry_count"] == baseline["entry_count"] == 4
+
+
+def test_poisson_nll_keeps_float32_observations_on_float64_full_nll_scale():
+    counts = np.array([[0., 1.], [2., 0.]], dtype=np.float32)
+    log_rate = np.log(np.array([0.5, 1.], dtype=np.float64))
+    sufficient, _ = poisson_sufficient(counts, log_rate, log_rate)
+    assert _poisson(counts, log_rate) == pytest.approx(sufficient["nll_per_entry"], abs=1e-12)
 
 
 def test_undefined_force_scores_are_explicit_and_paired_masks_must_match():

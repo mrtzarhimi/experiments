@@ -11,6 +11,7 @@ import sys
 
 import numpy as np
 import torch
+from scipy.special import gammaln
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
@@ -64,6 +65,34 @@ def _scale(ys, role="training"):
     return mean, std
 
 
+def estimate_spike_rates(blocks, floor=1e-6):
+    """Estimate per-electrode mean counts from exactly the supplied training rows."""
+    counts = [np.asarray(block.counts, dtype=np.float64) for block in blocks]
+    if not counts or any(x.ndim != 2 for x in counts):
+        raise ValueError("spike-rate estimate requires nonempty 2-D training blocks")
+    rates = np.concatenate(counts, axis=0).mean(axis=0)
+    rates = np.maximum(rates, float(floor))
+    return rates, np.log(rates)
+
+
+def _poisson_factorial_offset(data):
+    """Constant full-Poisson-NLL term for already materialized data."""
+    xs, _ = data
+    counts = np.concatenate([torch.expm1(x).numpy().astype(np.float64) for x in xs], axis=0)
+    return float(gammaln(counts + 1).mean())
+
+
+def constant_rate_validation_nll(train_blocks, validation_blocks):
+    """Score the training-only per-electrode rate baseline on paired validation rows."""
+    rates, log_rates = estimate_spike_rates(train_blocks)
+    truth = np.concatenate([np.asarray(block.counts, dtype=np.float64)
+                            for block in validation_blocks], axis=0)
+    if truth.ndim != 2 or truth.shape[1] != len(rates) or not len(truth):
+        raise ValueError("validation counts must pair with the training electrodes")
+    nll = np.exp(log_rates)[None, :] - truth * log_rates[None, :] + gammaln(truth + 1)
+    return float(nll.mean())
+
+
 def _batches(xs, ys, indices, batch_size, shuffle, rng):
     order = list(indices)
     if shuffle:
@@ -115,45 +144,65 @@ def _epoch(model, data, optimizer, arm, scaler=None, train=True):
     return total / denom
 
 
-def fit_model(train_blocks, validation_blocks, arm, width, seed, epochs=100):
+def fit_model(train_blocks, validation_blocks, arm, width, seed, epochs=100,
+              rate_bias=False):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     train = _tensors(train_blocks, arm == "behavior")
     val = _tensors(validation_blocks, arm == "behavior")
     scaler = _scale(train[1], "training") if arm == "behavior" else None
+    poisson_offset = _poisson_factorial_offset(val) if arm == "reconstruction" else 0.0
     if arm == "behavior":
         _scale(val[1], "validation")
     model = TrialRNN(train[0][0].shape[1], width, 85 if arm == "reconstruction" else 2)
+    if arm == "reconstruction" and rate_bias:
+        _, bias = estimate_spike_rates(train_blocks)
+        with torch.no_grad():
+            model.head.bias.copy_(torch.as_tensor(bias, dtype=model.head.bias.dtype))
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     history = []
     for _ in range(epochs):
         _epoch(model, train, opt, arm, scaler, True)
-        score = _epoch(model, val, opt, arm, scaler, False)
+        score = _epoch(model, val, opt, arm, scaler, False) + poisson_offset
         if not np.isfinite(score):
             raise ValueError("validation history contains a nonfinite loss")
         history.append(score)
     return model, history, scaler
 
 
-def select_epoch(inner_pairs, arm, width, seed, candidate_epochs=100):
+def select_epoch_details(inner_pairs, arm, width, seed, candidate_epochs=100,
+                         rate_bias=False):
     """Choose the earliest minimum mean validation-loss epoch over both folds."""
     histories = []
     for train_blocks, validation_blocks in inner_pairs:
         _, history, _ = fit_model(train_blocks, validation_blocks, arm, width, seed,
-                                  candidate_epochs)
+                                  candidate_epochs, rate_bias=rate_bias)
         if not np.isfinite(history).all():
             raise ValueError("validation history contains a nonfinite loss")
         histories.append(history)
     means = np.mean(np.asarray(histories), axis=0)
     # np.argmin returns the first minimum, implementing the earlier-epoch tie break.
-    return int(np.argmin(means)) + 1, means.tolist()
+    return int(np.argmin(means)) + 1, means.tolist(), [h for h in histories]
 
 
-def refit_and_save(train_blocks, arm, width, seed, epochs, output, provenance):
+def select_epoch(inner_pairs, arm, width, seed, candidate_epochs=100,
+                 rate_bias=False):
+    epoch, mean, _ = select_epoch_details(inner_pairs, arm, width, seed,
+                                          candidate_epochs, rate_bias)
+    return epoch, mean
+
+
+def refit_and_save(train_blocks, arm, width, seed, epochs, output, provenance,
+                   rate_bias=False):
     """Refit on all outer held-in trials and persist Phase 3 inputs."""
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     train = _tensors(train_blocks, arm == "behavior")
     scaler = _scale(train[1], "refit") if arm == "behavior" else None
     model = TrialRNN(train[0][0].shape[1], width, 85 if arm == "reconstruction" else 2)
+    spike_rates = spike_bias = None
+    if arm == "reconstruction" and rate_bias:
+        spike_rates, spike_bias = estimate_spike_rates(train_blocks)
+        with torch.no_grad():
+            model.head.bias.copy_(torch.as_tensor(spike_bias, dtype=model.head.bias.dtype))
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     for _ in range(epochs):
         _epoch(model, train, opt, arm, scaler, True)
@@ -162,6 +211,9 @@ def refit_and_save(train_blocks, arm, width, seed, epochs, output, provenance):
     torch.save(model.state_dict(), path)
     return {**provenance, "arm": arm, "width": width, "seed": seed,
             "selected_epoch": epochs, "state": path.name,
+            "rate_bias": bool(rate_bias),
+            "spike_rate_mean": spike_rates.tolist() if spike_rates is not None else None,
+            "spike_log_rate": spike_bias.tolist() if spike_bias is not None else None,
             "force_mean": scaler[0].tolist() if scaler else None,
             "force_std": scaler[1].tolist() if scaler else None}
 
@@ -204,7 +256,8 @@ def _load_day0(preflight_path, data_root, package_root):
 
 def fit_day0(preflight_path: Path, data_root: Path, package_root: Path, output: Path,
              outer_folds=(0, 1, 2), widths=WIDTHS, seeds=SEEDS,
-             candidate_epochs=100, arms=("reconstruction", "behavior")):
+             candidate_epochs=100, arms=("reconstruction", "behavior"),
+             reconstruction_rate_bias=False):
     """Nested Day-0 selection and outer held-in refits; holdouts stay closed."""
     payload, source, meta, view, manifest, columns, read_span, open_experiment = _load_day0(
         preflight_path, data_root, package_root)
@@ -223,6 +276,7 @@ def fit_day0(preflight_path: Path, data_root: Path, package_root: Path, output: 
             _verify_role(fit_blocks, pair.fit.clean_counts, columns, "inner-fit")
             _verify_role(val_blocks, pair.validation.clean_counts, columns, "inner-validation")
             inner_roles.append((fit_blocks, val_blocks))
+            print(f"Prepared inner roles: outer={fold} inner={inner_index}", flush=True)
         selection = exp.lock_selection({"noise_factor": 0.0})
         refit = exp.refit_data(selection, noise_seed=42, with_behavior=True)
         refit_blocks = _role_blocks(exp, exp.outer_fold.fit_group_ids, reader, columns)
@@ -232,25 +286,38 @@ def fit_day0(preflight_path: Path, data_root: Path, package_root: Path, output: 
                 cell = {"outer_fold": int(fold), "width": int(width), "seed": int(seed),
                         "selected_epochs": {}, "checkpoints": {}}
                 for arm in arms:
-                    epoch, mean_history = select_epoch(inner_roles, arm, int(width), int(seed),
-                                                       candidate_epochs)
+                    epoch, mean_history, fold_histories = select_epoch_details(
+                        inner_roles, arm, int(width), int(seed), candidate_epochs,
+                        rate_bias=(arm == "reconstruction" and reconstruction_rate_bias))
+                    print(f"Selected epoch: outer={fold} width={width} seed={seed} arm={arm} epoch={epoch}/{candidate_epochs}", flush=True)
                     relpath = Path(f"fold-{fold:02d}") / f"width-{width}" / f"seed-{seed}" / f"{arm}.pt"
                     provenance = {"session_id": source.session_id,
                                   "manifest_id": manifest.manifest_id,
                                   "outer_fold": int(fold), "unit_ids": [payload["shared_unit_ids_day0_order"][i] for i in range(len(columns))]}
                     details = refit_and_save(refit_blocks, arm, int(width), int(seed), epoch,
-                                             output / relpath.parent, provenance)
+                                             output / relpath.parent, provenance,
+                                             rate_bias=(arm == "reconstruction" and reconstruction_rate_bias))
                     # Ensure unique filename and retain selection diagnostics.
                     saved = output / relpath.parent / details["state"]
                     if saved != output / relpath:
                         saved.rename(output / relpath)
                     cell["selected_epochs"][arm] = epoch
+                    cell.setdefault("budget_limited", {})[arm] = epoch == candidate_epochs
                     cell["checkpoints"][arm] = {"path": relpath.as_posix(),
                         "model_dimensions": {"input": len(columns), "hidden_layers": [64, 32],
                                              "bottleneck": int(width),
                                              "output": 85 if arm == "reconstruction" else 2},
                         "validation_mean_loss": mean_history,
+                        "validation_histories_by_inner_fold": fold_histories,
+                        "validation_constant_rate_nll_by_inner_fold": (
+                            [constant_rate_validation_nll(train_blocks, val_blocks)
+                             for train_blocks, val_blocks in inner_roles]
+                            if arm == "reconstruction" else None),
+                        "rate_bias": details["rate_bias"],
+                        "spike_rate_mean": details["spike_rate_mean"],
+                        "spike_log_rate": details["spike_log_rate"],
                         "force_mean": details["force_mean"], "force_std": details["force_std"]}
+                    print(f"Refit complete: outer={fold} width={width} seed={seed} arm={arm}", flush=True)
                 cells.append(cell)
     result = {"schema_version": 1, "recording": source.session_id,
               "recording_sha256": next(r["sha256"] for r in payload["recordings"] if r["session_id"] == source.session_id),
@@ -320,11 +387,14 @@ def main():
     p.add_argument("--candidate-epochs", type=int, default=100)
     p.add_argument("--arms", nargs="+", choices=("reconstruction", "behavior"),
                    default=["reconstruction", "behavior"])
+    p.add_argument("--reconstruction-rate-bias", action="store_true",
+                   help="initialize reconstruction head bias from inner training split rates")
     a = p.parse_args()
     if a.candidate_epochs < 1 or any(w < 1 for w in a.widths) or any(s < 0 for s in a.seeds):
         p.error("epochs and widths must be positive; seeds must be nonnegative")
     result = fit_day0(a.preflight, a.data_root, a.spike_datasets, a.run_dir,
-                      a.outer_folds, a.widths, a.seeds, a.candidate_epochs, a.arms)
+                      a.outer_folds, a.widths, a.seeds, a.candidate_epochs, a.arms,
+                      a.reconstruction_rate_bias)
     print(f"Fit complete: {a.run_dir / 'manifest.json'} ({len(result['cells'])} cells)")
 
 if __name__ == "__main__": main()
