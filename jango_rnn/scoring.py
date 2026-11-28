@@ -184,7 +184,8 @@ def latent_metrics(source, target, probe):
     if predicted.shape != truth.shape:
         raise ValueError("latent probe prediction dimension does not match its target")
     ss_res = float(((truth - predicted) ** 2).sum())
-    ss_total = float((truth ** 2).sum())
+    centered_truth = truth - truth.mean(axis=0, keepdims=True)
+    ss_total = float((centered_truth ** 2).sum())
     singular = np.asarray(probe["singular_values"], float)
     sq = singular ** 2
     denom = float(sq @ sq)
@@ -192,6 +193,46 @@ def latent_metrics(source, target, probe):
             "rank": int(probe["rank"]),
             "effective_dimensionality": None if denom <= 0 else float(sq.sum() ** 2 / denom),
             "_sufficient": {"ss_res": ss_res, "ss_total": ss_total}}
+
+
+def paired_force_metrics(target, target_mask, predictions, cell):
+    """Score every paired condition on target-eligible rows, rejecting bad predictions."""
+    target, target_mask = np.asarray(target, float), np.asarray(target_mask, bool)
+    if target.shape != target_mask.shape or target.ndim != 2 or target.shape[1] != 2:
+        raise ValueError("force target and mask must be paired two-axis matrices")
+    eligible = mask_both(target_mask, target)
+    results = {}
+    for condition, prediction in predictions.items():
+        prediction = np.asarray(prediction, float)
+        if prediction.shape != target.shape:
+            raise ValueError(f"{cell} {condition} prediction shape does not match targets")
+        if not np.isfinite(prediction[eligible]).all():
+            raise ValueError(f"{cell} {condition} has a nonfinite prediction on eligible rows")
+        results[condition] = force_metrics(target, prediction, np.repeat(eligible[:, None], 2, axis=1))
+    return results, eligible
+
+
+def pool_latent_sufficient(folds):
+    """Pool fold residual/total sums and summarize saved probe dimensionality."""
+    ss_res = sum(float(fold["ss_res"]) for fold in folds)
+    ss_total = sum(float(fold["ss_total"]) for fold in folds)
+    dimensions = [float(fold["effective_dimensionality"]) for fold in folds
+                  if fold.get("effective_dimensionality") is not None]
+    return {"multivariate_r2": None if ss_total == 0 else float(1 - ss_res / ss_total),
+            "rank": max((int(fold["rank"]) for fold in folds), default=None),
+            "effective_dimensionality": None if not dimensions else float(np.mean(dimensions))}
+
+
+def aggregate_latent_sessions(session_folds):
+    """Pool folds within each Day-K session without weighting sessions by row count."""
+    return {session: pool_latent_sufficient(folds)
+            for session, folds in sorted(session_folds.items())}
+
+
+def estimate_summary(values):
+    values = [float(value) for value in values if value is not None]
+    return {"n_seeds": len(values), "mean": None if not values else float(np.mean(values)),
+            "std": None if len(values) < 2 else float(np.std(values, ddof=1))}
 
 
 def _save_json(path, value):
@@ -332,7 +373,7 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    fold_rows, pooled_samples, latent_pooled = [], {}, {}
+    dayk_rows, day0_rows, pooled_samples, latent_pooled = [], [], {}, {}
     day0_done = set()
     day0_pooled_done = set()
     day0_cache = {}
@@ -344,6 +385,7 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
         kread = np.load((phase3_manifest.parent / cell["artifacts"]["readouts"]).resolve(), allow_pickle=False)
         kprobe = json.loads((phase3_manifest.parent / cell["artifacts"]["probes"]).resolve().read_text())
         d0 = np.load(d0path, allow_pickle=False)
+        d0probe = json.loads(d0path.with_name("probes.json").read_text())
         d0cell = day0_manifest_cells[key]
         units = preflight["shared_unit_ids_day0_order"]
         columns0 = [meta0.unit_ids.index(u) for u in units]
@@ -355,15 +397,15 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
             if tuple(clean.spans) != tuple(d0spans) or tuple(clean.group_ids) != tuple(d0groups):
                 raise ValueError("Day-0 held-out span or group order differs from planned bins")
             counts = clean.clean_counts[:, columns0]
-            result = {}
+            result, force_predictions, latents = {}, {}, {}
             for arm in ARMS:
                 model = _load_model(d0cell["checkpoints"][arm], arm)
                 z = _encode_flat(model, counts, d0lengths)
+                latents[arm] = z
                 x = (z - d0[f"{arm}_latent_mean"]) / d0[f"{arm}_latent_std"]
                 pred_scaled = x @ d0[f"{arm}_weight"] + d0[f"{arm}_bias"]
                 pred = pred_scaled * d0["force_std"] + d0["force_mean"]
-                result[arm] = force_metrics(clean.targets, pred, clean.target_mask)
-                result[f"_{arm}_prediction"] = pred
+                force_predictions[arm] = pred
                 if arm == "reconstruction":
                     log_rate = _decode_flat(model, counts, d0lengths)
                     observed = np.ones_like(counts, dtype=bool)
@@ -371,12 +413,20 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                     baseline_loss = _poisson(counts[observed], np.broadcast_to(d0["spike_log_rate"], counts.shape)[observed])
                     result["poisson"] = {"model": model_loss, "constant_rate": baseline_loss,
                                           "model_minus_constant_rate": model_loss - baseline_loss}
-            paired = mask_both(clean.target_mask, clean.targets)
+            force_results, paired = paired_force_metrics(
+                clean.targets, clean.target_mask, force_predictions,
+                f"{day0}/fold-{fold}/width-{width}/seed-{seed}")
+            result.update(force_results)
+            for direction, srcarm, tgtarm in (("reconstruction_to_behavior", "reconstruction", "behavior"),
+                                               ("behavior_to_reconstruction", "behavior", "reconstruction")):
+                result[direction] = latent_metrics(latents[srcarm], latents[tgtarm], d0probe[direction])
             result["_pool"] = {arm: {"target": np.asarray(clean.targets)[paired].tolist(),
-                                    "prediction": result[f"_{arm}_prediction"][paired].tolist()}
+                                    "prediction": force_predictions[arm][paired].tolist()}
                                for arm in ARMS}
-            for arm in ARMS:
-                result.pop(f"_{arm}_prediction")
+            result["_latent_sufficient"] = {
+                direction: {**result[direction].pop("_sufficient"), "rank": result[direction]["rank"],
+                            "effective_dimensionality": result[direction]["effective_dimensionality"]}
+                for direction in ("reconstruction_to_behavior", "behavior_to_reconstruction")}
             return result
 
         if key not in day0_done:
@@ -402,11 +452,11 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                     p = zscaled @ kread[f"{arm}_{mode}_weight"] + kread[f"{arm}_{mode}_bias"]
                     p = p * d0["force_std"] + d0["force_mean"]
                     force_predictions[(arm, mode)] = p
-                    outputs[f"{arm}_{mode}"] = force_metrics(clean.targets, p, mask)
-            paired = mask_both(mask, clean.targets)
-            paired_conditions = [paired.copy() for _ in ARMS for _mode in ("zero", "adapted")]
-            paired_force_masks_agree(*paired_conditions)
-            valid_pair = paired
+            force_results, valid_pair = paired_force_metrics(
+                clean.targets, mask, {f"{arm}_{mode}": force_predictions[(arm, mode)]
+                    for arm in ARMS for mode in ("zero", "adapted")},
+                f"{session}/fold-{fold}/width-{width}/seed-{seed}")
+            outputs.update(force_results)
             outputs["paired_force_rows"] = int(valid_pair.sum())
             for direction, srcarm, tgtarm in (("reconstruction_to_behavior", "reconstruction", "behavior"),
                                                ("behavior_to_reconstruction", "behavior", "reconstruction")):
@@ -417,6 +467,13 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                 "prediction": force_predictions[(arm, mode)][paired].tolist()}
                 for arm in ARMS for mode in ("zero", "adapted")}
             outputs["_predictions"] = force_predictions
+            log_rate = _decode_flat(_load_model(d0cell["checkpoints"]["reconstruction"], "reconstruction"),
+                                    counts, lengths)
+            observed = np.ones_like(counts, dtype=bool)
+            model_loss = _poisson(counts[observed], log_rate[observed])
+            baseline_loss = _poisson(counts[observed], np.broadcast_to(d0["spike_log_rate"], counts.shape)[observed])
+            outputs["poisson"] = {"model": model_loss, "constant_rate": baseline_loss,
+                                  "model_minus_constant_rate": model_loss - baseline_loss}
             outputs["_latent_sufficient"] = {direction: value.pop("_sufficient")
                 for direction, value in (("reconstruction_to_behavior", outputs["reconstruction_to_behavior"]),
                                          ("behavior_to_reconstruction", outputs["behavior_to_reconstruction"]))}
@@ -431,6 +488,15 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                 pooled_samples[dest][0].append(np.asarray(pair["target"], float))
                 pooled_samples[dest][1].append(np.asarray(pair["prediction"], float))
             day0_pooled_done.add(key)
+            day0_rows.append({"session": day0, "outer_fold": fold, "width": width, "seed": seed,
+                              **{k: v for k, v in day0_result.items() if not k.startswith("_")},
+                              "reconstruction_minus_behavior_gap":
+                                  day0_result["reconstruction"]["variance_weighted_r2"] -
+                                  day0_result["behavior"]["variance_weighted_r2"]
+                                  if day0_result["reconstruction"]["variance_weighted_r2"] is not None and
+                                     day0_result["behavior"]["variance_weighted_r2"] is not None else None})
+            for direction, sums in day0_result["_latent_sufficient"].items():
+                latent_pooled.setdefault(("day0", width, seed, direction, day0), []).append(sums)
         for arm in ARMS:
             for mode in ("zero", "adapted"):
                 condition = f"{arm}_{mode}"
@@ -440,13 +506,9 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                 pooled_samples[dest][0].append(np.asarray(pair["target"], float))
                 pooled_samples[dest][1].append(np.asarray(pair["prediction"], float))
         for direction, sums in dk_result["_latent_sufficient"].items():
-            dest = (width, seed, direction, session)
-            accum = latent_pooled.setdefault(dest, {"ss_res": 0.0, "ss_total": 0.0,
-                                                       "rank": [], "effective_dimensionality": []})
-            accum["ss_res"] += sums["ss_res"]
-            accum["ss_total"] += sums["ss_total"]
-            accum["rank"].append(dk_result[direction]["rank"])
-            accum["effective_dimensionality"].append(dk_result[direction]["effective_dimensionality"])
+            latent_pooled.setdefault(("dayk", width, seed, direction, session), []).append(
+                {**sums, "rank": dk_result[direction]["rank"],
+                 "effective_dimensionality": dk_result[direction]["effective_dimensionality"]})
         for values in (day0_result, dk_result):
             if values is not None:
                 for metric in values.values():
@@ -462,51 +524,64 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
                        dk_result[f"{arm}_zero"]["variance_weighted_r2"] is None else
                        dk_result[f"{arm}_adapted"]["variance_weighted_r2"] - dk_result[f"{arm}_zero"]["variance_weighted_r2"])
                  for arm in ARMS}
-        day0_gap = None
-        if day0_result is not None:
-            rec0 = day0_result["reconstruction"]["variance_weighted_r2"]
-            beh0 = day0_result["behavior"]["variance_weighted_r2"]
-            if rec0 is not None and beh0 is not None:
-                day0_gap = rec0 - beh0
         clean_record = {"session": session, "outer_fold": fold, "width": width, "seed": seed,
-                        "day0": {k: v for k, v in day0_result.items() if k != "_pool"},
-                        "dayk": {k: v for k, v in dk_result.items() if k != "_pool"},
-                        "reconstruction_minus_behavior_gap": {"day0": day0_gap, "dayk": gaps},
+                        **{k: v for k, v in dk_result.items() if k != "_pool"},
+                        "reconstruction_minus_behavior_gap": {"dayk": gaps},
                         "adapted_minus_zero_shot_gain": gains}
-        fold_rows.append(clean_record)
+        dayk_rows.append(clean_record)
 
     fold_json = output_dir / "folds.json"
-    _save_json(fold_json, {"label": label, "phase": 4, "folds": fold_rows})
+    _save_json(fold_json, {"label": label, "phase": 4, "day0": day0_rows, "dayk": dayk_rows})
     flat = []
-    for row in fold_rows:
-        for day, values in (("day0", row["day0"] or {}), ("dayk", row["dayk"])):
-            for condition, metric in values.items():
-                if isinstance(metric, dict) and "variance_weighted_r2" in metric:
-                    flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
-                                 "width": row["width"], "seed": row["seed"], "day": day,
-                                 "condition": condition, "n_rows": metric["n_rows"],
-                                 "metric": "variance_weighted_r2", "estimate": metric["variance_weighted_r2"],
-                                 "variance_weighted_r2": metric["variance_weighted_r2"],
-                                 "axis0_r2": metric["per_axis_r2"][0], "axis1_r2": metric["per_axis_r2"][1],
-                                 "rank": None, "effective_dimensionality": None,
-                                 "model_loss": None, "constant_rate_loss": None})
+    for day, rows in (("day0", day0_rows), ("dayk", dayk_rows)):
+      for row in rows:
+        values = {k: v for k, v in row.items() if isinstance(v, dict)}
+        for condition, metric in values.items():
+            if isinstance(metric, dict) and "variance_weighted_r2" in metric:
+                flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
+                             "width": row["width"], "seed": row["seed"], "day": day,
+                             "condition": condition, "n_rows": metric["n_rows"],
+                             "metric": "variance_weighted_r2", "estimate": metric["variance_weighted_r2"],
+                             "variance_weighted_r2": metric["variance_weighted_r2"],
+                             "axis0_r2": metric["per_axis_r2"][0], "axis1_r2": metric["per_axis_r2"][1],
+                             "rank": None, "effective_dimensionality": None,
+                             "model_loss": None, "constant_rate_loss": None})
         for direction in ("reconstruction_to_behavior", "behavior_to_reconstruction"):
-            metric = row["dayk"][direction]
+            if direction not in values:
+                continue
+            metric = row[direction]
             flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
-                         "width": row["width"], "seed": row["seed"], "day": "dayk",
+                         "width": row["width"], "seed": row["seed"], "day": day,
                          "condition": direction, "n_rows": metric["n_rows"],
                          "metric": "multivariate_r2", "estimate": metric["multivariate_r2"],
                          "variance_weighted_r2": None, "axis0_r2": None, "axis1_r2": None,
                          "rank": metric["rank"], "effective_dimensionality": metric["effective_dimensionality"],
                          "model_loss": None, "constant_rate_loss": None})
-        poisson = row["day0"]["poisson"]
-        flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
-                     "width": row["width"], "seed": row["seed"], "day": "day0",
-                     "condition": "reconstruction_poisson", "n_rows": None,
-                     "metric": "model_minus_constant_rate", "estimate": poisson["model_minus_constant_rate"],
-                     "variance_weighted_r2": None, "axis0_r2": None, "axis1_r2": None,
-                     "rank": None, "effective_dimensionality": None,
-                     "model_loss": poisson["model"], "constant_rate_loss": poisson["constant_rate"]})
+        if "poisson" in values:
+            poisson = values["poisson"]
+            flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
+                         "width": row["width"], "seed": row["seed"], "day": day,
+                         "condition": "reconstruction_poisson", "n_rows": None,
+                         "metric": "model_minus_constant_rate", "estimate": poisson["model_minus_constant_rate"],
+                         "variance_weighted_r2": None, "axis0_r2": None, "axis1_r2": None,
+                         "rank": None, "effective_dimensionality": None,
+                         "model_loss": poisson["model"], "constant_rate_loss": poisson["constant_rate"]})
+        if day == "day0":
+            comparisons = [("reconstruction_minus_behavior_gap",
+                            row.get("reconstruction_minus_behavior_gap"))]
+        else:
+            comparisons = [(f"gap_{mode}", row["reconstruction_minus_behavior_gap"]["dayk"][mode])
+                           for mode in ("zero", "adapted")]
+            comparisons.extend((f"calibration_gain_{arm}", row["adapted_minus_zero_shot_gain"][arm])
+                               for arm in ARMS)
+        for comparison, estimate in comparisons:
+            if estimate is not None:
+                flat.append({"session": row["session"], "outer_fold": row["outer_fold"],
+                             "width": row["width"], "seed": row["seed"], "day": day,
+                             "condition": comparison, "n_rows": None, "metric": "r2_difference",
+                             "estimate": estimate, "variance_weighted_r2": None, "axis0_r2": None,
+                             "axis1_r2": None, "rank": None, "effective_dimensionality": None,
+                             "model_loss": None, "constant_rate_loss": None})
     with (output_dir / "folds.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(flat[0]) if flat else
                                 ["session", "outer_fold", "width", "seed", "day", "condition", "n_rows", "metric", "estimate", "variance_weighted_r2", "axis0_r2", "axis1_r2", "rank", "effective_dimensionality", "model_loss", "constant_rate_loss"])
@@ -523,11 +598,15 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
             pooled_report.setdefault(group, {"sessions": {}})["sessions"][session_key] = metric
         else:
             pooled_report.setdefault(group, {})["pooled"] = metric
-    for (width, seed, direction, session_key), val in latent_pooled.items():
-        group = f"width-{width}/seed-{seed}/dayk/{direction}"
-        pooled_report.setdefault(group, {"sessions": {}})["sessions"][session_key] = {
-            "multivariate_r2": None if val["ss_total"] <= 0 else 1 - val["ss_res"] / val["ss_total"],
-            "rank": max(val["rank"]), "effective_dimensionality": float(np.mean(val["effective_dimensionality"]))}
+    latent_groups = {}
+    for (day, width, seed, direction, session_key), folds in latent_pooled.items():
+        latent_groups.setdefault((day, width, seed, direction), {})[session_key] = folds
+    for (day, width, seed, direction), sessions in latent_groups.items():
+        group = f"width-{width}/seed-{seed}/{day}/{direction}"
+        if day == "day0":
+            pooled_report.setdefault(group, {})["pooled"] = pool_latent_sufficient(next(iter(sessions.values())))
+        else:
+            pooled_report.setdefault(group, {"sessions": {}})["sessions"] = aggregate_latent_sessions(sessions)
     # Day-K reporting gives each session equal weight after pooling its held-out folds.
     for width, seed, day, condition, session_key in pooled_samples:
         if day != "dayk":
@@ -536,6 +615,16 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
         values = [m["variance_weighted_r2"] for m in pooled_report[group]["sessions"].values()
                   if m["variance_weighted_r2"] is not None]
         pooled_report[group]["equal_session_weight_variance_weighted_r2"] = None if not values else float(np.mean(values))
+    for key, value in list(pooled_report.items()):
+        if not key.startswith("width-") or "/seed-" not in key:
+            continue
+        if "/day0/" in key:
+            continue
+        if (key.endswith(("/reconstruction_to_behavior", "/behavior_to_reconstruction")) and
+                value.get("sessions") and "equal_session_weight_multivariate_r2" not in value):
+            scores = [m["multivariate_r2"] for m in value["sessions"].values()
+                      if m["multivariate_r2"] is not None]
+            value["equal_session_weight_multivariate_r2"] = None if not scores else float(np.mean(scores))
     seed_groups = {}
     for key, value in pooled_report.items():
         if not key.startswith("width-") or "/seed-" not in key:
@@ -550,15 +639,18 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
             if metric is None and "equal_session_weight_variance_weighted_r2" in value:
                 score = value["equal_session_weight_variance_weighted_r2"]
             elif metric is not None:
-                score = metric["variance_weighted_r2"]
+                score = metric.get("variance_weighted_r2", metric.get("multivariate_r2"))
+            elif "equal_session_weight_multivariate_r2" in value:
+                score = value["equal_session_weight_multivariate_r2"]
             else:
                 continue
             if score is not None:
                 scores.append(float(score))
         if scores:
-            pooled_report.setdefault(f"{width_part}/seed_variability/{metric_key}", {})[
-                "variance_weighted_r2"] = {"n_seeds": len(scores), "mean": float(np.mean(scores)),
-                                             "std": float(np.std(scores, ddof=1)) if len(scores) > 1 else 0.0}
+            stats = estimate_summary(scores)
+            pooled_report[f"{width_part}/seed_variability/{metric_key}"] = {
+                **stats,
+                "estimate": "r2"}
     comparison_scores = {}
     widths = {key[0] for key in pooled_samples}
     seeds = {key[1] for key in pooled_samples}
@@ -588,18 +680,72 @@ def score_study(phase3_manifest: Path, output_dir: Path, data_root: Path,
         scores = [score for _, score in observations]
         pooled_report[f"width-{width}/seed_variability/{comparison}"] = {
             "per_seed": {str(seed): score for seed, score in observations},
-            "n_seeds": len(scores), "mean": float(np.mean(scores)),
-            "std": float(np.std(scores, ddof=1)) if len(scores) > 1 else 0.0,
+            **estimate_summary(scores),
             "session_weighting": "equal across Day-K sessions" if comparison.startswith("dayk") else "pooled Day-0 OOF"}
     summary = {"label": label, "phase": 4, "status": "complete", "manifest": str(phase3_manifest),
                "force_pooling": "out-of-fold predictions pooled before R2; Day-K sessions equally weighted", "pooled": pooled_report,
-               "folds": len(fold_rows), "day0_cells_scored_once": len(day0_done),
+               "folds": len(dayk_rows), "day0_cells_scored_once": len(day0_done),
                "note": "continuous estimates; no binary containment verdict"}
     _save_json(output_dir / "summary.json", summary)
-    (output_dir / "study.md").write_text(f"# Phase 4 {label} scoring study\n\n"
-        f"Scored {len(fold_rows)} Day-K cells and {len(day0_done)} unique Day-0 cells. "
-        "Results are continuous estimates; no binary containment verdict is reported.\n\n"
-        "Fold-level results: `folds.csv`, `folds.json`. Pooled OOF force R² is recorded in `summary.json`.\n")
+    def fmt(value):
+        return "undefined" if value is None else f"{value:.4f}"
+    widths = sorted({key.split("/")[0] for key in pooled_report if key.startswith("width-")})
+    report = [f"# Phase 4 {label} scoring study", "",
+              f"Scored {len(dayk_rows)} Day-K cells and {len(day0_done)} unique Day-0 cells. "
+              "Results are continuous estimates; no binary containment verdict is reported.", "",
+              "Day-0 scores are exported once per fit cell and labeled with the Day-0 session ID. "
+              "Day-K force values give sessions equal weight after pooling held-out folds.", "",
+              "## Estimates by width", ""]
+    for width_part in widths:
+        report.extend([f"### {width_part}", ""])
+        for day, conditions in (("day0", ("reconstruction", "behavior")),
+                                ("dayk", ("reconstruction_zero", "behavior_zero",
+                                          "reconstruction_adapted", "behavior_adapted"))):
+            report.append(f"**{day.upper()} force variance-weighted R²**")
+            for condition in conditions:
+                seedvals = []
+                for key, value in pooled_report.items():
+                    if key.startswith(width_part + "/seed-") and key.endswith(f"/{day}/{condition}"):
+                        score = value.get("pooled", {}).get("variance_weighted_r2")
+                        if day == "dayk":
+                            score = value.get("equal_session_weight_variance_weighted_r2")
+                        seedvals.append((key.split("/seed-")[1].split("/")[0], score))
+                if seedvals:
+                    report.append(f"- {condition}: " + ", ".join(f"seed {seed} {fmt(score)}" for seed, score in sorted(seedvals)))
+            report.append("")
+        for key, label_text in (("day0_gap", "Day-0 reconstruction − behavior gap"),
+                                ("dayk_gap_zero", "Day-K zero-shot reconstruction − behavior gap"),
+                                ("dayk_gap_adapted", "Day-K adapted reconstruction − behavior gap"),
+                                ("dayk_gain_reconstruction", "Day-K reconstruction calibration gain"),
+                                ("dayk_gain_behavior", "Day-K behavior calibration gain")):
+            value = pooled_report.get(f"{width_part}/seed_variability/{key}")
+            if value:
+                report.append(f"- {label_text}: mean {fmt(value['mean'])}, sample SD {fmt(value['std'])}, n={value['n_seeds']}")
+        report.append("")
+        for day in ("day0", "dayk"):
+            report.append(f"**{day.upper()} bidirectional latent probes**")
+            for direction in ("reconstruction_to_behavior", "behavior_to_reconstruction"):
+                vals = []
+                for key, value in pooled_report.items():
+                    if key.startswith(width_part + "/seed-") and key.endswith(f"/{day}/{direction}"):
+                        metric = value.get("pooled")
+                        if metric is None:
+                            sessions = value.get("sessions", {})
+                            metric = {"multivariate_r2": value.get("equal_session_weight_multivariate_r2"),
+                                      "effective_dimensionality": (float(np.mean([m["effective_dimensionality"] for m in sessions.values()]))
+                                          if sessions else None)}
+                        vals.append((key.split("/seed-")[1].split("/")[0], metric))
+                for seed, metric in sorted(vals):
+                    report.append(f"- {direction}, seed {seed}: R² {fmt(metric['multivariate_r2'])}; "
+                                  f"effective dimensionality {fmt(metric['effective_dimensionality'])}")
+                variability = pooled_report.get(f"{width_part}/seed_variability/{day}/{direction}")
+                if variability:
+                    report.append(f"  Seed R² mean {fmt(variability['mean'])}, sample SD {fmt(variability['std'])}, n={variability['n_seeds']}")
+            report.append("")
+    report.extend(["Fold-level estimates are in `folds.csv` and `folds.json`; pooled force, latent, "
+                   "Poisson comparisons, and seed summaries are in `summary.json`. Both Day-0 and Day-K "
+                   "include both latent directions and the reconstruction Poisson comparison."])
+    (output_dir / "study.md").write_text("\n".join(report) + "\n")
     return summary
 
 

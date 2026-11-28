@@ -61,4 +61,4 @@ Score a completed Phase 3 study using the saved encoders, readouts, and probes o
   --output-dir runs/phase4
 ```
 
-The scorer validates the manifests, recording hashes, split identities, checkpoints, and fit artifacts before requesting held-out bins through `Experiment.score`. It writes fold-level CSV and JSON plus a Markdown summary under the ignored output directory. For a smoke label, add `--label smoke`; use `--data-root` or `--spike-datasets` to override the default local paths.
+The scorer validates the manifests, recording hashes, split identities, checkpoints, and fit artifacts before requesting held-out bins through `Experiment.score`. It writes one Day-0 row per saved cell and Day-K rows per session to `folds.csv` and `folds.json`, plus pooled and equal-session estimates in `summary.json` and `study.md`. Both files include bidirectional latent scores and the reconstruction Poisson comparison for each day. For a smoke label, add `--label smoke`; use `--data-root` or `--spike-datasets` to override the default local paths.

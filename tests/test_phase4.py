@@ -9,7 +9,9 @@ import numpy as np
 import pytest
 
 from jango_rnn.phase3 import fit_whitened_probe
-from jango_rnn.scoring import force_metrics, latent_metrics, paired_force_masks_agree, score_day0_once, score_study, validate_phase3_contract
+from jango_rnn.scoring import (force_metrics, latent_metrics, paired_force_metrics,
+    paired_force_masks_agree, aggregate_latent_sessions, estimate_summary,
+    pool_latent_sufficient, score_day0_once, score_study, validate_phase3_contract)
 
 
 def test_latent_directions_are_scored_independently_on_synthetic_asymmetric_spaces():
@@ -27,6 +29,64 @@ def test_latent_directions_are_scored_independently_on_synthetic_asymmetric_spac
     assert reverse["multivariate_r2"] < 0.8
     assert forward["rank"] == 2 and reverse["rank"] == 3
     assert forward["effective_dimensionality"] == pytest.approx(2, abs=0.2)
+
+
+def test_latent_r2_uses_heldout_whitened_target_mean():
+    probe = {"weight": np.zeros((1, 1)), "bias": np.zeros(1),
+             "target_mean": np.array([100.]), "target_basis": np.ones((1, 1)),
+             "target_scale": np.ones(1), "singular_values": np.ones(1), "rank": 1}
+    # Whitened targets are [9, 11]. Prediction is the held-in center 0;
+    # total SS must be measured around the held-out mean 10, not zero.
+    result = latent_metrics(np.zeros((2, 1)), np.array([[109.], [111.]]), probe)
+    assert result["multivariate_r2"] == pytest.approx(-100.)
+
+
+def test_latent_r2_is_undefined_when_heldout_total_sum_is_zero():
+    probe = {"weight": np.zeros((1, 1)), "bias": np.zeros(1),
+             "target_mean": np.array([4.]), "target_basis": np.ones((1, 1)),
+             "target_scale": np.ones(1), "singular_values": np.ones(1), "rank": 1}
+    result = latent_metrics(np.zeros((3, 1)), np.full((3, 1), 4.), probe)
+    assert result["multivariate_r2"] is None
+
+
+def test_paired_force_metrics_rejects_nonfinite_prediction_with_cell_and_condition():
+    y = np.array([[0., 0.], [1., 1.]])
+    mask = np.ones_like(y, dtype=bool)
+    predictions = {"reconstruction_zero": y.copy(), "behavior_zero": y.copy()}
+    predictions["behavior_zero"][1, 0] = np.nan
+    with pytest.raises(ValueError, match="cell-7.*behavior_zero.*nonfinite"):
+        paired_force_metrics(y, mask, predictions, "cell-7")
+
+
+def test_latent_pooling_combines_residual_and_heldout_total_sums():
+    result = pool_latent_sufficient([
+        {"ss_res": 2., "ss_total": 4., "rank": 2, "effective_dimensionality": 1.5},
+        {"ss_res": 3., "ss_total": 6., "rank": 2, "effective_dimensionality": 1.8},
+    ])
+    assert result["multivariate_r2"] == pytest.approx(0.5)
+    assert result["effective_dimensionality"] == pytest.approx(1.65)
+
+
+def test_aggregation_pools_multiple_folds_per_dayk_session_and_scores_reused_day0_once():
+    calls = []
+    cache = {}
+    for session in ("dayk-a", "dayk-b", "dayk-a"):
+        score_day0_once(cache, (1, 8, 42), lambda: calls.append("day0") or {"fit": 1})
+    sessions = aggregate_latent_sessions({
+        "dayk-a": [
+            {"ss_res": 1., "ss_total": 4., "rank": 2, "effective_dimensionality": 1.5},
+            {"ss_res": 2., "ss_total": 6., "rank": 2, "effective_dimensionality": 1.7},
+        ],
+        "dayk-b": [
+            {"ss_res": 1., "ss_total": 8., "rank": 2, "effective_dimensionality": 1.9},
+            {"ss_res": 1., "ss_total": 2., "rank": 2, "effective_dimensionality": 1.6},
+        ],
+    })
+    assert calls == ["day0"]
+    assert sessions["dayk-a"]["multivariate_r2"] == pytest.approx(0.7)
+    assert sessions["dayk-b"]["multivariate_r2"] == pytest.approx(0.8)
+    assert estimate_summary([0.4])["std"] is None
+    assert estimate_summary([0.4, 0.6])["std"] == pytest.approx(np.sqrt(0.02))
 
 
 def test_force_metrics_uses_only_rows_with_both_axes_observed():
