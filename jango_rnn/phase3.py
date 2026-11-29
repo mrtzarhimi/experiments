@@ -233,6 +233,11 @@ def _calibrate(weight, bias, xs, ys, masks, force_mean, force_std, *, seed):
 
 
 def _load_inputs(preflight_path, manifest_path, data_root, package_root):
+    # Resolve the companion package here, before importing any of its public APIs.
+    # This keeps every CLI that shares the loader independent of PYTHONPATH.
+    package_src = str((Path(package_root) / "src").resolve())
+    if package_src not in sys.path:
+        sys.path.insert(0, package_src)
     from spike_datasets.xds import discover_sessions, inspect_session, read_span
     from spike_datasets.binning import plan_view
     from spike_datasets.splits import load_manifest

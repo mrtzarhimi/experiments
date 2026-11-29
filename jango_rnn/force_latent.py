@@ -27,6 +27,24 @@ def make_force_rows(trials, masks, trial_ids=None):
     return np.asarray(rows, float).reshape(-1, 10), np.asarray(ids, dtype=np.int64).reshape(-1, 2)
 
 
+def make_aligned_rows(neural_trials, force_trials, masks, trial_ids):
+    """Build neural/force rows once, preserving protocol trial IDs and bin order."""
+    if not (len(neural_trials) == len(force_trials) == len(masks) == len(trial_ids)):
+        raise ValueError("neural, force, mask, and trial ID lists must align")
+    xs, ys, ids = [], [], []
+    for neural, force, mask, tid in zip(neural_trials, force_trials, masks, trial_ids):
+        neural, force = np.asarray(neural), np.asarray(force)
+        target, row_ids = make_force_rows([force], [mask], [tid])
+        if len(neural) != len(force):
+            raise ValueError("neural and force trial lengths differ")
+        for row, (trial_id, bin_id) in zip(target, row_ids):
+            xs.append(neural[bin_id]); ys.append(row); ids.append((trial_id, bin_id))
+    width = np.asarray(neural_trials[0]).shape[1] if neural_trials else 0
+    return (np.asarray(xs, dtype=float).reshape(-1, width),
+            np.asarray(ys, dtype=float).reshape(-1, 10),
+            np.asarray(ids, dtype=np.int64).reshape(-1, 2))
+
+
 @dataclass
 class ForcePCA:
     mean: np.ndarray
@@ -67,14 +85,8 @@ def fit_ridge(x, y, alpha):
 
 def nested_fit(train_trials, validation_trials, alphas=(1e-4, 1e-2, 1., 100.)):
     """Each trial is (neural, force, force_mask, trial_id); nested pairs are supplied by caller."""
-    def rows(trials):
-        xs=[]; ys=[]; ids=[]
-        for neural, force, mask, tid in trials:
-            target, rowids = make_force_rows([force], [mask], [tid])
-            for i, (t_id, t) in enumerate(rowids):
-                xs.append(neural[t]); ys.append(target[i]); ids.append((t_id, t))
-        return np.asarray(xs), np.asarray(ys), np.asarray(ids, dtype=np.int64)
-    xtr, ftr, idtr = rows(train_trials); xval, fval, idval = rows(validation_trials)
+    xtr, ftr, idtr = make_aligned_rows(*zip(*train_trials))
+    xval, fval, idval = make_aligned_rows(*zip(*validation_trials))
     transform = fit_transform(ftr); ytr=transform.transform(ftr); yval=transform.transform(fval)
     scores=[]
     for alpha in alphas:
@@ -117,7 +129,7 @@ def run(preflight_path, manifest_path, data_root, package_root, output):
                 enc=_load_model(cell["checkpoints"]["reconstruction"],"reconstruction")
                 neural=_latent_trials(enc,blocks)
                 trials=[]
-                for j,b in enumerate(blocks): trials.append((neural[j],b.targets,b.target_mask,j))
+                for j,b in enumerate(blocks): trials.append((neural[j],b.targets,b.target_mask,b.trial_id))
                 inner_roles.append(trials)
             role_trials.append(inner_roles)
         records_inner=[]; alphas=(1e-4,1e-2,1.,100.)
@@ -126,22 +138,22 @@ def run(preflight_path, manifest_path, data_root, package_root, output):
         # Aggregate validation scores for alpha across folds via stored selection; refit only outer held-in.
         mean_scores=np.mean([r["validation_scores"] for r in records_inner],axis=0)
         alpha=float(alphas[int(np.argmax(mean_scores))])
+        selected_index=alphas.index(alpha)
         blocks=_read_heldin(exp,source0,read_span,preflight["shared_unit_ids_day0_order"],meta0.unit_ids)
         enc=_load_model(cell["checkpoints"]["reconstruction"],"reconstruction")
-        neural=_latent_trials(enc,blocks); alltr=[(neural[j],b.targets,b.target_mask,j) for j,b in enumerate(blocks)]
-        xx=[]; ff=[]
-        for n,f,m,t in alltr:
-            _, yy, ids=make_force_rows([f],[m],[t]); xx.extend(n[i] for _,i in ids); ff.extend(yy)
+        neural=_latent_trials(enc,blocks); alltr=[(neural[j],b.targets,b.target_mask,b.trial_id) for j,b in enumerate(blocks)]
+        xx, ff, outer_ids = make_aligned_rows(*zip(*alltr))
         transform=fit_transform(ff); z=transform.transform(ff); w,b=fit_ridge(xx,z,alpha)
         base=output/f"fold-{fold:02d}-width-{cell['width']}-seed-{cell['seed']}"; base.mkdir(parents=True,exist_ok=True)
         np.savez_compressed(base/"artifacts.npz",weight=w,bias=b,force_mean=transform.mean,
             force_scale=transform.scale,pca_mean=transform.pca_mean,components=transform.components)
-        np.savez_compressed(base/"row_ids.npz", outer_heldin=np.asarray([
-            (tid,t) for tid, n, f, m in alltr for _,t in make_force_rows([f],[m],[tid])[1]],dtype=np.int64),
+        np.savez_compressed(base/"row_ids.npz", outer_heldin=outer_ids,
             **{f"inner_{i}_fit":r["training_ids"] for i,r in enumerate(records_inner)},
             **{f"inner_{i}_validation":r["validation_ids"] for i,r in enumerate(records_inner)})
-        summary={"outer_fold":fold,"width":cell["width"],"seed":cell["seed"],"split_id":split0.manifest_id,
+        summary={"outer_fold":fold,"width":cell["width"],"seed":cell["seed"],
+          "session_id":source0.session_id,"split_id":split0.manifest_id,
           "selected_alpha":alpha,"inner_validation_r2":[r["validation_r2"] for r in records_inner],
+          "inner_validation_r2_at_selected_alpha":[r["validation_scores"][selected_index] for r in records_inner],
           "inner_mean_r2_by_alpha":dict(zip(map(str,alphas),mean_scores.tolist())),
           "inner_force_pca_reconstruction_r2":[r["pca_reconstruction_r2"] for r in records_inner],
           "outer_holdout_access":False,"selection":"two inner validation folds"}
