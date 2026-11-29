@@ -1,4 +1,4 @@
-# Jango RNN latents
+# Jango reconstruction and behavior
 
 The experiment tests how much of a force-defined latent can be recovered from a frozen spike reconstruction RNN. Ridge and a one-hidden-layer MLP predict a four-component PCA representation of recent force from the RNN bottleneck. The synthetic study compares shared spike–force factors with an independent-force control.
 
@@ -14,8 +14,8 @@ git clone https://github.com/mrtzarhimi/experiments.git
 git clone https://github.com/mrtzarhimi/spike-datasets.git
 git -C spike-datasets checkout --detach 6c92c162a609bf1676dd7340cdca874cfd69c5b9
 git -C experiments lfs pull
-cd experiments/experiments/jango-rnn-latents
-export SPIKE_DATASETS_PATH="$(cd ../../../spike-datasets && pwd)"
+cd experiments/jango-reconstruction-and-behavior
+export SPIKE_DATASETS_PATH="$(cd ../../spike-datasets && pwd)"
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
@@ -51,7 +51,7 @@ git clone https://github.com/mrtzarhimi/experiments.git
 git -C /content/experiments lfs pull
 git clone https://github.com/mrtzarhimi/spike-datasets.git
 git -C /content/spike-datasets checkout --detach 6c92c162a609bf1676dd7340cdca874cfd69c5b9
-cd /content/experiments/experiments/jango-rnn-latents
+cd /content/experiments/jango-reconstruction-and-behavior
 python -m pip install -r requirements.txt
 ```
 
@@ -60,13 +60,13 @@ Run the full synthetic study in a separate cell:
 ```bash
 %%bash
 set -euo pipefail
-cd /content/experiments/experiments/jango-rnn-latents
+cd /content/experiments/jango-reconstruction-and-behavior
 out="runs/force-latent-full-$(date -u +%Y%m%dT%H%M%SZ)"
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m jango_rnn.synthetic_force_latent \
   --spike-datasets /content/spike-datasets --profile full --device cpu --output-dir "$out"
 ```
 
-To use a Drive handoff, unpack a repository ZIP that includes the actual synthetic fixture into `/content/experiments` in place of the experiment clone and LFS steps. The file must end up at `/content/experiments/experiments/jango-rnn-latents/fixtures/jango-synthetic-xds.zip`. Keep the `spike-datasets` checkout and dependency installation steps.
+To use a Drive handoff, unpack a repository ZIP that includes the actual synthetic fixture into `/content/experiments` in place of the experiment clone and LFS steps. The file must end up at `/content/experiments/jango-reconstruction-and-behavior/fixtures/jango-synthetic-xds.zip`. Keep the `spike-datasets` checkout and dependency installation steps.
 
 ### Compare CPU and T4
 
@@ -82,7 +82,7 @@ assert 'T4' in gpu_name.upper(), 'This is not a T4; do not label results T4.'
 Warm up both backends and verify that a CUDA checkpoint reloads on CPU:
 
 ~~~bash
-%cd /content/experiments/experiments/jango-rnn-latents
+%cd /content/experiments/jango-reconstruction-and-behavior
 %env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 !python -m jango_rnn.synthetic_force_latent --spike-datasets /content/spike-datasets --profile smoke --device cpu --output-dir runs/cpu-smoke
 !python -m jango_rnn.synthetic_force_latent --spike-datasets /content/spike-datasets --profile smoke --device cuda --output-dir runs/cuda-smoke
@@ -92,7 +92,7 @@ Warm up both backends and verify that a CUDA checkpoint reloads on CPU:
 import json, torch
 from pathlib import Path
 from jango_rnn.training import TrialRNN
-root = Path('/content/experiments/experiments/jango-rnn-latents/runs/cuda-smoke/shared/day0')
+root = Path('/content/experiments/jango-reconstruction-and-behavior/runs/cuda-smoke/shared/day0')
 cell = json.loads((root/'manifest.json').read_text())['cells'][0]
 entry = cell['checkpoints']['reconstruction']
 state = torch.load(root/entry['path'], map_location='cpu', weights_only=True)
@@ -107,7 +107,7 @@ Run full profiles in alternating order, using a new output directory for each ru
 
 ~~~python
 import os, subprocess
-os.chdir('/content/experiments/experiments/jango-rnn-latents')
+os.chdir('/content/experiments/jango-reconstruction-and-behavior')
 env = {**os.environ, 'OMP_NUM_THREADS':'1', 'OPENBLAS_NUM_THREADS':'1', 'MKL_NUM_THREADS':'1'}
 for repeat, order in enumerate((('cpu','cuda'), ('cuda','cpu'), ('cpu','cuda')), 1):
     for device in order:
@@ -125,7 +125,7 @@ Compare CPU and CUDA row IDs exactly and inspect deltas in latent R², force R²
 ~~~python
 import json, numpy as np
 from pathlib import Path
-root = Path('/content/experiments/experiments/jango-rnn-latents/runs')
+root = Path('/content/experiments/jango-reconstruction-and-behavior/runs')
 metric_names = ('ridge_latent_r2','mlp_latent_r2','ridge_force_r2','mlp_force_r2',
                 'model_spike_nll','model_spike_rmse')
 for repeat in range(1, 4):
@@ -160,7 +160,7 @@ from google.colab import drive
 drive.mount('/content/drive')
 from pathlib import Path
 import shutil
-source = Path('/content/experiments/experiments/jango-rnn-latents/runs')
+source = Path('/content/experiments/jango-reconstruction-and-behavior/runs')
 target = Path('/content/drive/MyDrive/jango-cuda-benchmark-runs')
 target.mkdir(parents=True, exist_ok=True)
 for path in source.iterdir():
@@ -175,7 +175,7 @@ Timing and conclusion summary cell:
 ~~~python
 import json, numpy as np
 from pathlib import Path
-root = Path('/content/experiments/experiments/jango-rnn-latents/runs')
+root = Path('/content/experiments/jango-reconstruction-and-behavior/runs')
 for field in ('end_to_end_seconds','rnn_fit_seconds','mlp_fit_seconds','scoring_seconds'):
     cpu = [json.loads((root/f'full-cpu-r{r:02d}'/'benchmark.json').read_text())[field] for r in range(1,4)]
     gpu = [json.loads((root/f'full-cuda-r{r:02d}'/'benchmark.json').read_text())[field] for r in range(1,4)]
