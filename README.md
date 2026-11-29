@@ -75,3 +75,5 @@ Run force-latent prediction on outer held-in trials (CPU by default):
 ```
 
 Ridge strength is selected by mean R² across the two inner validation folds. Each fold fits its standardizer and four-component force PCA on training trials only; the selected mapper and transform are then refit on outer held-in trials. Each cell writes `artifacts.npz`, `row_ids.npz`, and `provenance.json` under ignored `runs/force-latent/`. This phase does not access outer holdout rows.
+
+Add `--compare` and use a fresh output directory to fit the 32-unit tanh MLP alongside ridge. Set the inner-selection budget with `--mlp-epochs`. After fitting, the command scores both mappers on the same held-out Day-0 and zero-shot Day-K rows through `Experiment.score`. The comparison writes `scores.json` and the paired score row IDs. It includes latent and current-bin force R², the force PCA reference, and spike reconstruction NLL and RMSE.

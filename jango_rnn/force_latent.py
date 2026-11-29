@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 
 import numpy as np
+import torch
+from torch import nn
 
-from .phase3 import _load_inputs, _load_model, _latent_trials, _read_heldin
-from .training import _role_blocks
+from .phase3 import _load_inputs, _load_model, _sha256
+from .scoring import _decode_flat, _encode_flat, force_metrics, poisson_sufficient
 
 
 def make_force_rows(trials, masks, trial_ids=None):
@@ -83,83 +85,273 @@ def fit_ridge(x, y, alpha):
     return w, ym-xm@w
 
 
+def predict_mlp(weights, x):
+    hidden = np.tanh(np.asarray(x) @ weights["mlp_hidden_weight"] + weights["mlp_hidden_bias"])
+    return hidden @ weights["mlp_output_weight"] + weights["mlp_output_bias"]
+
+
+def fit_mlp(x, y, *, seed, epochs, weight_decay, validation=None):
+    """Fit a 32-unit tanh mapper and fold its training-only scaling into the first layer."""
+    mean, scale = x.mean(axis=0), np.maximum(x.std(axis=0), 1e-8)
+    features = torch.as_tensor((x - mean) / scale, dtype=torch.float32)
+    targets = torch.as_tensor(y, dtype=torch.float32)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        model = nn.Sequential(nn.Linear(x.shape[1], 32), nn.Tanh(), nn.Linear(32, y.shape[1]))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=weight_decay)
+    generator = torch.Generator().manual_seed(seed)
+    if validation is not None:
+        val_x, val_y = validation
+        val_features = torch.as_tensor((val_x - mean) / scale, dtype=torch.float32)
+    history = []
+    for _ in range(epochs):
+        for indices in torch.randperm(len(features), generator=generator).split(128):
+            optimizer.zero_grad(set_to_none=True)
+            loss = nn.functional.mse_loss(model(features[indices]), targets[indices])
+            loss.backward()
+            optimizer.step()
+        if validation is not None:
+            with torch.inference_mode():
+                history.append(score_r2(val_y, model(val_features).numpy()))
+    weight = model[0].weight.detach().numpy().T / scale[:, None]
+    return {
+        "mlp_hidden_weight": weight,
+        "mlp_hidden_bias": model[0].bias.detach().numpy() - mean @ weight,
+        "mlp_output_weight": model[2].weight.detach().numpy().T.copy(),
+        "mlp_output_bias": model[2].bias.detach().numpy().copy(),
+    }, history
+
+
 def nested_fit(train_trials, validation_trials, alphas=(1e-4, 1e-2, 1., 100.)):
     """Each trial is (neural, force, force_mask, trial_id); nested pairs are supplied by caller."""
-    xtr, ftr, idtr = make_aligned_rows(*zip(*train_trials))
-    xval, fval, idval = make_aligned_rows(*zip(*validation_trials))
-    transform = fit_transform(ftr); ytr=transform.transform(ftr); yval=transform.transform(fval)
-    scores=[]
+    train = make_aligned_rows(*zip(*train_trials))
+    validation = make_aligned_rows(*zip(*validation_trials))
+    transform, scores, pca_r2, _ = _validate_mappers(train, validation, alphas)
+    alpha = float(alphas[int(np.argmax(scores))])
+    weight, bias = fit_ridge(train[0], transform.transform(train[1]), alpha)
+    return {"transform": transform, "weight": weight, "bias": bias, "alpha": alpha,
+            "validation_r2": max(scores), "validation_scores": scores,
+            "validation_ids": validation[2], "training_ids": train[2],
+            "pca_reconstruction_r2": pca_r2}
+
+
+def _validate_mappers(train, validation, alphas, *, seed=42, mlp_epochs=0, weight_decays=()):
+    x_train, f_train, _ = train
+    x_val, f_val, _ = validation
+    transform = fit_transform(f_train)
+    y_train, y_val = transform.transform(f_train), transform.transform(f_val)
+    scores = []
     for alpha in alphas:
-        w,b=fit_ridge(xtr,ytr,alpha); scores.append(score_r2(yval,xval@w+b))
-    alpha=float(alphas[int(np.argmax(scores))]); w,b=fit_ridge(xtr,ytr,alpha)
-    return {"transform":transform,"weight":w,"bias":b,"alpha":alpha,
-            "validation_r2":max(scores),"validation_scores":scores,
-            "validation_ids":idval,"training_ids":idtr,
-            "pca_reconstruction_r2":score_r2(fval, transform.inverse(yval))}
+        weight, bias = fit_ridge(x_train, y_train, alpha)
+        scores.append(score_r2(y_val, x_val @ weight + bias))
+    histories = [fit_mlp(x_train, y_train, seed=seed, epochs=mlp_epochs, weight_decay=decay,
+                         validation=(x_val, y_val))[1] for decay in weight_decays]
+    if not np.isfinite(scores).all() or not np.isfinite(histories).all():
+        raise ValueError("mapper selection requires finite inner-validation scores")
+    return transform, scores, score_r2(f_val, transform.inverse(y_val)), histories
+
+
+def _scoring_rows(clean, view, group_ids, encoder, columns):
+    groups = set(group_ids)
+    blocks = [(group.group_id, block) for group in view.groups if group.group_id in groups
+              for block in group.blocks]
+    spans = tuple(span for _, block in blocks for span in block.spans)
+    group_order = tuple(group for group, block in blocks for _ in block.spans)
+    if not spans or spans != clean.spans or group_order != clean.group_ids:
+        raise ValueError("protocol rows do not match the trial plan")
+    if clean.targets is None or clean.target_mask is None:
+        raise ValueError("force-latent scoring requires measured force")
+    lengths = [len(block.spans) for _, block in blocks]
+    trial_ids = [block.trial_id for _, block in blocks]
+    counts = clean.clean_counts[:, columns]
+    neural = _encode_flat(encoder, counts, lengths)
+    boundaries = np.cumsum(lengths)[:-1]
+    rows = make_aligned_rows(np.split(neural, boundaries), np.split(clean.targets, boundaries),
+                             np.split(clean.target_mask, boundaries), trial_ids)
+    if len(rows[0]) == 0:
+        raise ValueError("split role has no complete force windows")
+    return rows, counts, lengths
+
+
+def _score_comparison(cells, sources, records, preflight, open_experiment, output, label):
+    from spike_datasets.binning import plan_view
+    from spike_datasets.splits import load_manifest
+    from spike_datasets.xds import inspect_session
+
+    units = preflight["shared_unit_ids_day0_order"]
+    sessions = {}
+    for session in [preflight["day0"], *preflight["dayk"]]:
+        source, record = sources[session], records[session]
+        if (Path(source.path).resolve() != Path(record["path"]).resolve()
+                or _sha256(source.path) != record["sha256"]):
+            raise ValueError(f"recording identity differs from preflight: {session}")
+        meta = inspect_session(source)
+        columns = [meta.unit_ids.index(unit) for unit in units]
+        view = plan_view(meta, mode="trial", bin_width_s=preflight["bin_width_s"])
+        split = load_manifest(json.dumps(record["split_manifest"]), view)
+        sessions[session] = (source, view, split, columns)
+
+    results = {"label": label, "status": "complete", "day0": [], "dayk": []}
+    for cell, base, selected in cells:
+        fold, width, seed = (cell[key] for key in ("outer_fold", "width", "seed"))
+        encoder = _load_model(cell["checkpoints"]["reconstruction"], "reconstruction")
+        with np.load(base / "artifacts.npz", allow_pickle=False) as arrays:
+            fitted = dict(arrays)
+        transform = ForcePCA(fitted["force_mean"], fitted["force_scale"], fitted["pca_mean"],
+                             fitted["components"])
+        for session, (source, view, split, columns) in sessions.items():
+            exp = open_experiment(source, view, split, fold)
+            selection = exp.lock_selection(selected)
+
+            def score(clean):
+                (neural, force, ids), counts, lengths = _scoring_rows(
+                    clean, view, exp.outer_fold.held_out_group_ids, encoder, columns)
+                latent = transform.transform(force)
+                current_force = force[:, -2:]
+                mask = np.ones_like(current_force, dtype=bool)
+                model_spikes, baseline_spikes = poisson_sufficient(
+                    counts, _decode_flat(encoder, counts, lengths), fitted["spike_log_rate"])
+                result = {
+                    "session": session, "outer_fold": fold, "width": width, "seed": seed,
+                    "split_id": split.manifest_id, "n_rows": len(ids),
+                    "force_pca_reference": force_metrics(current_force,
+                                                         transform.inverse(latent)[:, -2:], mask),
+                    "spike_reconstruction": {"model": model_spikes, "constant_rate": baseline_spikes},
+                }
+                predictions = {"ridge": neural @ fitted["weight"] + fitted["bias"],
+                               "mlp": predict_mlp(fitted, neural)}
+                for name, prediction in predictions.items():
+                    if not np.isfinite(prediction).all():
+                        raise ValueError(f"{name} produced nonfinite predictions for {session}")
+                    residual = np.square(latent - prediction).sum(axis=0)
+                    total = np.square(latent - latent.mean(axis=0)).sum(axis=0)
+                    result[name] = {
+                        "latent": {
+                            "multivariate_r2": float(1 - residual.sum() / total.sum()) if total.sum() else None,
+                            "per_component_r2": [float(1 - e / t) if t else None for e, t in zip(residual, total)],
+                            "ss_res": residual.tolist(), "ss_total": total.tolist(),
+                        },
+                        "force": force_metrics(current_force, transform.inverse(prediction)[:, -2:], mask),
+                    }
+                for kind, pooled, per_dimension in (
+                    ("latent", "multivariate_r2", "per_component_r2"),
+                    ("force", "variance_weighted_r2", "per_axis_r2"),
+                ):
+                    ridge, mlp = (result[name][kind] for name in ("ridge", "mlp"))
+                    a, b = ridge[pooled], mlp[pooled]
+                    result[f"{kind}_r2_mlp_minus_ridge"] = b - a if None not in (a, b) else None
+                    result[f"{per_dimension}_mlp_minus_ridge"] = [
+                        b - a if None not in (a, b) else None
+                        for a, b in zip(ridge[per_dimension], mlp[per_dimension], strict=True)
+                    ]
+                return result, ids
+
+            result, row_ids = exp.score(selection, score, with_behavior=True).value
+            row_path = base / f"score-{session}-row-ids.npy"
+            np.save(row_path, row_ids, allow_pickle=False)
+            result["row_ids"] = str(row_path.relative_to(output))
+            results["day0" if session == preflight["day0"] else "dayk"].append(result)
+    scores_path = output / "scores.json"
+    temporary = scores_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n")
+    temporary.replace(scores_path)
+    return results
+
+
+def run(preflight_path, manifest_path, data_root, package_root, output, *,
+        compare=False, mlp_epochs=100, label="force-latent-comparison"):
+    if compare and mlp_epochs < 1:
+        raise ValueError("MLP candidate epochs must be positive")
+    (preflight, phase2, records, sources, source0, meta0, view0, split0,
+     _, open_experiment) = _load_inputs(preflight_path, manifest_path, data_root, package_root)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    columns = [meta0.unit_ids.index(unit) for unit in preflight["shared_unit_ids_day0_order"]]
+    alphas = (1e-4, 1e-2, 1., 100.)
+    weight_decays = (0., 1e-3) if compare else ()
+    cells, prepared = [], []
+    for cell in phase2["cells"]:
+        fold, width, seed = (cell[key] for key in ("outer_fold", "width", "seed"))
+        exp = open_experiment(source0, view0, split0, fold)
+        encoder = _load_model(cell["checkpoints"]["reconstruction"], "reconstruction")
+        inner_ridge, inner_mlp, inner_pca = [], [], []
+        row_ids = {}
+        for i, inner in enumerate(exp.outer_fold.inner_folds):
+            pair = exp.inner_data(i, noise_factor=0., noise_seed=42, with_behavior=True)
+            train, _, _ = _scoring_rows(pair.fit, view0, inner.fit_group_ids, encoder, columns)
+            validation, _, _ = _scoring_rows(pair.validation, view0, inner.validation_group_ids, encoder, columns)
+            _, scores, pca_r2, histories = _validate_mappers(
+                train, validation, alphas, seed=seed, mlp_epochs=mlp_epochs, weight_decays=weight_decays)
+            inner_ridge.append(scores)
+            inner_pca.append(pca_r2)
+            inner_mlp.append(histories)
+            row_ids.update({f"inner_{i}_fit": train[2], f"inner_{i}_validation": validation[2]})
+
+        mean_scores = np.mean(inner_ridge, axis=0)
+        selected_index = int(np.argmax(mean_scores))
+        alpha = alphas[selected_index]
+        selected = {"noise_factor": 0., "ridge_alpha": alpha}
+        if compare:
+            mean_history = np.mean(inner_mlp, axis=0)
+            epoch_index, decay_index = np.unravel_index(np.argmax(mean_history.T), mean_history.T.shape)
+            selected.update(mlp_epochs=int(epoch_index) + 1, mlp_weight_decay=weight_decays[decay_index])
+        heldin = exp.refit_data(exp.lock_selection(selected), noise_seed=42, with_behavior=True)
+        (neural, force, row_ids["outer_heldin"]), counts, _ = _scoring_rows(
+            heldin, view0, exp.outer_fold.fit_group_ids, encoder, columns)
+        transform = fit_transform(force)
+        latent = transform.transform(force)
+        weight, bias = fit_ridge(neural, latent, alpha)
+        arrays = {"weight": weight, "bias": bias, "force_mean": transform.mean,
+                  "force_scale": transform.scale, "pca_mean": transform.pca_mean,
+                  "components": transform.components}
+        summary = {
+            "outer_fold": fold, "width": width, "seed": seed, "session_id": source0.session_id,
+            "split_id": split0.manifest_id, "selected_alpha": alpha,
+            "inner_validation_r2": [max(scores) for scores in inner_ridge],
+            "inner_validation_r2_at_selected_alpha": [scores[selected_index] for scores in inner_ridge],
+            "inner_mean_r2_by_alpha": dict(zip(map(str, alphas), mean_scores.tolist())),
+            "inner_force_pca_reconstruction_r2": inner_pca,
+            "outer_holdout_access": False, "selection": "two inner validation folds",
+        }
+        if compare:
+            mapper, _ = fit_mlp(neural, latent, seed=seed, epochs=selected["mlp_epochs"],
+                                weight_decay=selected["mlp_weight_decay"])
+            arrays.update(mapper, spike_log_rate=np.log(np.maximum(counts.mean(axis=0), 1e-6)))
+            summary["mlp"] = {"selected_epochs": selected["mlp_epochs"],
+                              "selected_weight_decay": selected["mlp_weight_decay"],
+                              "candidate_epochs": mlp_epochs, "candidate_weight_decays": weight_decays,
+                              "inner_validation_r2": inner_mlp}
+        base = output / f"fold-{fold:02d}-width-{width}-seed-{seed}"
+        base.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(base / "artifacts.npz", **arrays)
+        np.savez_compressed(base / "row_ids.npz", **row_ids)
+        (base / "provenance.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+        cells.append(summary)
+        if compare:
+            prepared.append((cell, base, selected))
+
+    result = {"phase": "force-latent", "status": "complete", "cells": cells,
+              "outer_holdout_access": False}
+    (output / "manifest.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    if compare:
+        _score_comparison(prepared, sources, records, preflight, open_experiment, output, label)
+    return result
 
 
 def main():
-    p=argparse.ArgumentParser(description="Fit force-latent prediction on outer held-in trials")
-    p.add_argument("--preflight", type=Path, default=Path("runs/phase1/preflight.json"))
-    p.add_argument("--day0-manifest", type=Path, default=Path("runs/phase2-day0/manifest.json"))
-    p.add_argument("--data-root", type=Path, default=Path("/mnt/projects/second_stunt/spike_datasets/data/real/jango"))
-    p.add_argument("--spike-datasets", type=Path, default=Path("/mnt/projects/second_stunt/spike_datasets"))
-    p.add_argument("--output-dir", type=Path, default=Path("runs/force-latent"))
-    a=p.parse_args()
-    # Real-data executor added below via shared Phase 2 protocol interfaces.
-    run(a.preflight,a.day0_manifest,a.data_root,a.spike_datasets,a.output_dir)
+    parser = argparse.ArgumentParser(description="Fit force-latent mappers and optionally score a paired comparison")
+    parser.add_argument("--preflight", type=Path, default=Path("runs/phase1/preflight.json"))
+    parser.add_argument("--day0-manifest", type=Path, default=Path("runs/phase2-day0/manifest.json"))
+    parser.add_argument("--data-root", type=Path, default=Path("/mnt/projects/second_stunt/spike_datasets/data/real/jango"))
+    parser.add_argument("--spike-datasets", type=Path, default=Path("/mnt/projects/second_stunt/spike_datasets"))
+    parser.add_argument("--output-dir", type=Path, default=Path("runs/force-latent"))
+    parser.add_argument("--compare", action="store_true", help="fit ridge and MLP, then score Day-0 and zero-shot Day-K")
+    parser.add_argument("--mlp-epochs", type=int, default=100, help="maximum MLP epochs for inner-fold selection")
+    parser.add_argument("--label", default="force-latent-comparison")
+    args = parser.parse_args()
+    run(args.preflight, args.day0_manifest, args.data_root, args.spike_datasets, args.output_dir,
+        compare=args.compare, mlp_epochs=args.mlp_epochs, label=args.label)
 
 
-def run(preflight_path, manifest_path, data_root, package_root, output):
-    (preflight, phase2, records, sources, source0, meta0, view0, split0,
-     read_span, open_experiment)=_load_inputs(preflight_path,manifest_path,data_root,package_root)
-    output=Path(output); output.mkdir(parents=True,exist_ok=True)
-    columns=[meta0.unit_ids.index(unit) for unit in preflight["shared_unit_ids_day0_order"]]
-    cells=[]
-    for cell in phase2["cells"]:
-        fold=int(cell["outer_fold"]); exp=open_experiment(source0,view0,split0,fold)
-        reader=lambda span,*,with_behavior: read_span(source0,span,with_behavior=with_behavior)
-        role_trials=[]
-        for inner_i, inner in enumerate(exp.outer_fold.inner_folds):
-            pair=exp.inner_data(inner_i,noise_factor=0.,noise_seed=42,with_behavior=True)
-            groups=[(inner.fit_group_ids, "fit"),(inner.validation_group_ids,"validation")]
-            inner_roles=[]
-            for group_ids,role in groups:
-                blocks=_role_blocks(exp,group_ids,reader,columns)
-                enc=_load_model(cell["checkpoints"]["reconstruction"],"reconstruction")
-                neural=_latent_trials(enc,blocks)
-                trials=[]
-                for j,b in enumerate(blocks): trials.append((neural[j],b.targets,b.target_mask,b.trial_id))
-                inner_roles.append(trials)
-            role_trials.append(inner_roles)
-        records_inner=[]; alphas=(1e-4,1e-2,1.,100.)
-        for i,(tr,va) in enumerate(role_trials):
-            result=nested_fit(tr,va,alphas); records_inner.append(result)
-        # Aggregate validation scores for alpha across folds via stored selection; refit only outer held-in.
-        mean_scores=np.mean([r["validation_scores"] for r in records_inner],axis=0)
-        alpha=float(alphas[int(np.argmax(mean_scores))])
-        selected_index=alphas.index(alpha)
-        blocks=_read_heldin(exp,source0,read_span,preflight["shared_unit_ids_day0_order"],meta0.unit_ids)
-        enc=_load_model(cell["checkpoints"]["reconstruction"],"reconstruction")
-        neural=_latent_trials(enc,blocks); alltr=[(neural[j],b.targets,b.target_mask,b.trial_id) for j,b in enumerate(blocks)]
-        xx, ff, outer_ids = make_aligned_rows(*zip(*alltr))
-        transform=fit_transform(ff); z=transform.transform(ff); w,b=fit_ridge(xx,z,alpha)
-        base=output/f"fold-{fold:02d}-width-{cell['width']}-seed-{cell['seed']}"; base.mkdir(parents=True,exist_ok=True)
-        np.savez_compressed(base/"artifacts.npz",weight=w,bias=b,force_mean=transform.mean,
-            force_scale=transform.scale,pca_mean=transform.pca_mean,components=transform.components)
-        np.savez_compressed(base/"row_ids.npz", outer_heldin=outer_ids,
-            **{f"inner_{i}_fit":r["training_ids"] for i,r in enumerate(records_inner)},
-            **{f"inner_{i}_validation":r["validation_ids"] for i,r in enumerate(records_inner)})
-        summary={"outer_fold":fold,"width":cell["width"],"seed":cell["seed"],
-          "session_id":source0.session_id,"split_id":split0.manifest_id,
-          "selected_alpha":alpha,"inner_validation_r2":[r["validation_r2"] for r in records_inner],
-          "inner_validation_r2_at_selected_alpha":[r["validation_scores"][selected_index] for r in records_inner],
-          "inner_mean_r2_by_alpha":dict(zip(map(str,alphas),mean_scores.tolist())),
-          "inner_force_pca_reconstruction_r2":[r["pca_reconstruction_r2"] for r in records_inner],
-          "outer_holdout_access":False,"selection":"two inner validation folds"}
-        (base/"provenance.json").write_text(json.dumps(summary,indent=2)+"\n"); cells.append(summary)
-    result={"phase":"force-latent","status":"complete","cells":cells,"outer_holdout_access":False}
-    (output/"manifest.json").write_text(json.dumps(result,indent=2)+"\n"); return result
-
-
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    main()
