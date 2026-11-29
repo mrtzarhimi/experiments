@@ -62,3 +62,16 @@ Score a completed Phase 3 study using the saved encoders, readouts, and probes o
 ```
 
 The scorer validates the manifests, recording hashes, split identities, checkpoints, and fit artifacts before requesting held-out bins through `Experiment.score`. It writes one Day-0 row per saved cell and Day-K rows per session to `folds.csv` and `folds.json`, plus pooled and equal-session estimates in `summary.json` and `study.md`. Both files include bidirectional latent scores and the reconstruction Poisson comparison for each day. For a smoke label, add `--label smoke`; use `--data-root` or `--spike-datasets` to override the default local paths.
+
+Run force-latent prediction on outer held-in trials (CPU by default):
+
+```sh
+/mnt/projects/second_stunt/gpfa-from-scratch/.venv/bin/python -m jango_rnn.force_latent \
+  --preflight runs/phase1/preflight.json \
+  --day0-manifest runs/phase2-day0/manifest.json \
+  --data-root /mnt/projects/second_stunt/spike_datasets/data/real/jango \
+  --spike-datasets /mnt/projects/second_stunt/spike_datasets \
+  --output-dir runs/force-latent
+```
+
+Ridge strength is selected by mean R² across the two inner validation folds. Each fold fits its standardizer and four-component force PCA on training trials only; the selected mapper and transform are then refit on outer held-in trials. Each cell writes `artifacts.npz`, `row_ids.npz`, and `provenance.json` under ignored `runs/force-latent/`. This phase does not access outer holdout rows.
