@@ -14,6 +14,57 @@ This repository collects:
 
 Each experiment lives in its own folder.
 
+## Synthetic Jango force-latent comparison
+
+The [full synthetic study](reports/jango-force-latent-synthetic.md) reports held-out latent and force R², spike Poisson NLL, and expected-count RMSE for ridge and a one-hidden-layer MLP. The public fixture contains 14 synthetic XDS recordings in one Git LFS archive. The experiment runs on CPU with the public `spike-datasets` checkout pinned to the study revision.
+
+From a fresh terminal on Linux or macOS with Git LFS and Python 3.10+ installed:
+
+```sh
+git lfs install
+git clone --branch codex/jango-rnn-latents https://github.com/mrtzarhimi/experiments.git
+git clone https://github.com/mrtzarhimi/spike-datasets.git
+git -C spike-datasets checkout --detach 6c92c162a609bf1676dd7340cdca874cfd69c5b9
+cd experiments
+git lfs pull
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-jango.txt
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m jango_rnn.synthetic_force_latent \
+  --profile smoke --output-dir runs/force-latent-smoke
+```
+
+In a fresh Google Colab notebook, run this setup cell:
+
+```bash
+%%bash
+set -euo pipefail
+cd /content
+if ! git lfs version >/dev/null 2>&1; then
+  apt-get -qq update
+  apt-get -qq install -y git-lfs
+fi
+git lfs install
+git clone --branch codex/jango-rnn-latents https://github.com/mrtzarhimi/experiments.git
+git clone https://github.com/mrtzarhimi/spike-datasets.git
+git -C spike-datasets checkout --detach 6c92c162a609bf1676dd7340cdca874cfd69c5b9
+cd /content/experiments
+git lfs pull
+python -m pip install -r requirements-jango.txt
+```
+
+Run the experiment in a separate Colab cell:
+
+```bash
+%%bash
+set -euo pipefail
+cd /content/experiments
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m jango_rnn.synthetic_force_latent \
+  --profile smoke --output-dir runs/force-latent-smoke
+```
+
+Use `--profile full --output-dir runs/force-latent-full` for all widths (4, 8, 16), five training seeds (42, 7, 135, 2026, 1010), and three outer folds. Each command requires a fresh output directory. It writes a top-level `summary.json` and each control's `comparison/scores.json` under that directory. The full study uses 100 candidate epochs for the encoders and MLP, with held-out scoring after the inner selections and refits. The smoke profile exercises the workflow with one cell per control and two candidate epochs.
+
 ## Jango RNN experiment
 
 Run the Phase 1 metadata and held-in preflight with the verified CPU Python:
