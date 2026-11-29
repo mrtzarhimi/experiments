@@ -208,3 +208,5 @@ __marimo__/
 
 
 *.obsidian
+/runs/
+/jango-reconstruction-and-behavior/runs/
