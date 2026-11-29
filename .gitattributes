@@ -1,1 +1,1 @@
-/fixtures/jango-synthetic-xds.zip filter=lfs diff=lfs merge=lfs -text
+/experiments/jango-rnn-latents/fixtures/jango-synthetic-xds.zip filter=lfs diff=lfs merge=lfs -text
