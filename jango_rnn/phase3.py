@@ -124,6 +124,7 @@ def _load_model(checkpoint, arm, device="cpu"):
     model = TrialRNN(dims["input"], dims["bottleneck"], dims["output"])
     state = torch.load(checkpoint["_resolved_path"], map_location="cpu", weights_only=True)
     model.load_state_dict(state, strict=True)
+    model.to(device)
     model.eval()
     model.requires_grad_(False)
     if any(p.requires_grad for p in model.parameters()):

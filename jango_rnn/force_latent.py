@@ -5,6 +5,7 @@ import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 import torch
@@ -12,6 +13,11 @@ from torch import nn
 
 from .phase3 import _load_inputs, _load_model, _sha256
 from .scoring import _decode_flat, _encode_flat, force_metrics, poisson_sufficient
+
+
+def _sync_device(device):
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(torch.device(device))
 
 
 def make_force_rows(trials, masks, trial_ids=None):
@@ -90,36 +96,45 @@ def predict_mlp(weights, x):
     return hidden @ weights["mlp_output_weight"] + weights["mlp_output_bias"]
 
 
-def fit_mlp(x, y, *, seed, epochs, weight_decay, validation=None):
+def fit_mlp(x, y, *, seed, epochs, weight_decay, validation=None, device="cpu", timings=None):
     """Fit a 32-unit tanh mapper and fold its training-only scaling into the first layer."""
+    device = torch.device(device)
+    if timings is not None:
+        _sync_device(device)
+        started = time.perf_counter()
     mean, scale = x.mean(axis=0), np.maximum(x.std(axis=0), 1e-8)
-    features = torch.as_tensor((x - mean) / scale, dtype=torch.float32)
-    targets = torch.as_tensor(y, dtype=torch.float32)
-    with torch.random.fork_rng(devices=[]):
+    features = torch.as_tensor((x - mean) / scale, dtype=torch.float32, device=device)
+    targets = torch.as_tensor(y, dtype=torch.float32, device=device)
+    with torch.random.fork_rng(devices=[device.index or torch.cuda.current_device()] if device.type == "cuda" else []):
         torch.manual_seed(seed)
-        model = nn.Sequential(nn.Linear(x.shape[1], 32), nn.Tanh(), nn.Linear(32, y.shape[1]))
+        model = nn.Sequential(nn.Linear(x.shape[1], 32), nn.Tanh(), nn.Linear(32, y.shape[1])).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
     if validation is not None:
         val_x, val_y = validation
-        val_features = torch.as_tensor((val_x - mean) / scale, dtype=torch.float32)
+        val_features = torch.as_tensor((val_x - mean) / scale, dtype=torch.float32, device=device)
     history = []
     for _ in range(epochs):
         for indices in torch.randperm(len(features), generator=generator).split(128):
+            indices = indices.to(device)
             optimizer.zero_grad(set_to_none=True)
             loss = nn.functional.mse_loss(model(features[indices]), targets[indices])
             loss.backward()
             optimizer.step()
         if validation is not None:
             with torch.inference_mode():
-                history.append(score_r2(val_y, model(val_features).numpy()))
-    weight = model[0].weight.detach().numpy().T / scale[:, None]
-    return {
+                history.append(score_r2(val_y, model(val_features).detach().cpu().numpy()))
+    weight = model[0].weight.detach().cpu().numpy().T / scale[:, None]
+    result = {
         "mlp_hidden_weight": weight,
-        "mlp_hidden_bias": model[0].bias.detach().numpy() - mean @ weight,
-        "mlp_output_weight": model[2].weight.detach().numpy().T.copy(),
-        "mlp_output_bias": model[2].bias.detach().numpy().copy(),
-    }, history
+        "mlp_hidden_bias": model[0].bias.detach().cpu().numpy() - mean @ weight,
+        "mlp_output_weight": model[2].weight.detach().cpu().numpy().T.copy(),
+        "mlp_output_bias": model[2].bias.detach().cpu().numpy().copy(),
+    }
+    if timings is not None:
+        _sync_device(device)
+        timings.append({"seconds": time.perf_counter() - started, "epochs": int(epochs)})
+    return result, history
 
 
 def nested_fit(train_trials, validation_trials, alphas=(1e-4, 1e-2, 1., 100.)):
@@ -135,7 +150,8 @@ def nested_fit(train_trials, validation_trials, alphas=(1e-4, 1e-2, 1., 100.)):
             "pca_reconstruction_r2": pca_r2}
 
 
-def _validate_mappers(train, validation, alphas, *, seed=42, mlp_epochs=0, weight_decays=()):
+def _validate_mappers(train, validation, alphas, *, seed=42, mlp_epochs=0, weight_decays=(),
+                      device="cpu", timings=None):
     x_train, f_train, _ = train
     x_val, f_val, _ = validation
     transform = fit_transform(f_train)
@@ -145,13 +161,14 @@ def _validate_mappers(train, validation, alphas, *, seed=42, mlp_epochs=0, weigh
         weight, bias = fit_ridge(x_train, y_train, alpha)
         scores.append(score_r2(y_val, x_val @ weight + bias))
     histories = [fit_mlp(x_train, y_train, seed=seed, epochs=mlp_epochs, weight_decay=decay,
-                         validation=(x_val, y_val))[1] for decay in weight_decays]
+                         validation=(x_val, y_val), device=device, timings=timings)[1]
+                for decay in weight_decays]
     if not np.isfinite(scores).all() or not np.isfinite(histories).all():
         raise ValueError("mapper selection requires finite inner-validation scores")
     return transform, scores, score_r2(f_val, transform.inverse(y_val)), histories
 
 
-def _scoring_rows(clean, view, group_ids, encoder, columns):
+def _scoring_rows(clean, view, group_ids, encoder, columns, device="cpu"):
     groups = set(group_ids)
     blocks = [(group.group_id, block) for group in view.groups if group.group_id in groups
               for block in group.blocks]
@@ -164,7 +181,7 @@ def _scoring_rows(clean, view, group_ids, encoder, columns):
     lengths = [len(block.spans) for _, block in blocks]
     trial_ids = [block.trial_id for _, block in blocks]
     counts = clean.clean_counts[:, columns]
-    neural = _encode_flat(encoder, counts, lengths)
+    neural = _encode_flat(encoder, counts, lengths, device=device)
     boundaries = np.cumsum(lengths)[:-1]
     rows = make_aligned_rows(np.split(neural, boundaries), np.split(clean.targets, boundaries),
                              np.split(clean.target_mask, boundaries), trial_ids)
@@ -173,7 +190,8 @@ def _scoring_rows(clean, view, group_ids, encoder, columns):
     return rows, counts, lengths
 
 
-def _score_comparison(cells, sources, records, preflight, open_experiment, output, label):
+def _score_comparison(cells, sources, records, preflight, open_experiment, output, label,
+                      device="cpu", timing=None):
     from spike_datasets.binning import plan_view
     from spike_datasets.splits import load_manifest
     from spike_datasets.xds import inspect_session
@@ -194,7 +212,7 @@ def _score_comparison(cells, sources, records, preflight, open_experiment, outpu
     results = {"label": label, "status": "complete", "day0": [], "dayk": []}
     for cell, base, selected in cells:
         fold, width, seed = (cell[key] for key in ("outer_fold", "width", "seed"))
-        encoder = _load_model(cell["checkpoints"]["reconstruction"], "reconstruction")
+        encoder = _load_model(cell["checkpoints"]["reconstruction"], "reconstruction", device=device)
         with np.load(base / "artifacts.npz", allow_pickle=False) as arrays:
             fitted = dict(arrays)
         transform = ForcePCA(fitted["force_mean"], fitted["force_scale"], fitted["pca_mean"],
@@ -205,12 +223,12 @@ def _score_comparison(cells, sources, records, preflight, open_experiment, outpu
 
             def score(clean):
                 (neural, force, ids), counts, lengths = _scoring_rows(
-                    clean, view, exp.outer_fold.held_out_group_ids, encoder, columns)
+                    clean, view, exp.outer_fold.held_out_group_ids, encoder, columns, device=device)
                 latent = transform.transform(force)
                 current_force = force[:, -2:]
                 mask = np.ones_like(current_force, dtype=bool)
                 model_spikes, baseline_spikes = poisson_sufficient(
-                    counts, _decode_flat(encoder, counts, lengths), fitted["spike_log_rate"])
+                    counts, _decode_flat(encoder, counts, lengths, device=device), fitted["spike_log_rate"])
                 result = {
                     "session": session, "outer_fold": fold, "width": width, "seed": seed,
                     "split_id": split.manifest_id, "n_rows": len(ids),
@@ -251,6 +269,9 @@ def _score_comparison(cells, sources, records, preflight, open_experiment, outpu
             np.save(row_path, row_ids, allow_pickle=False)
             result["row_ids"] = str(row_path.relative_to(output))
             results["day0" if session == preflight["day0"] else "dayk"].append(result)
+    if timing is not None:
+        _sync_device(device)
+        timing["scoring_seconds"] = time.perf_counter() - timing.pop("_scoring_started")
     scores_path = output / "scores.json"
     temporary = scores_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n")
@@ -259,7 +280,8 @@ def _score_comparison(cells, sources, records, preflight, open_experiment, outpu
 
 
 def run(preflight_path, manifest_path, data_root, package_root, output, *,
-        compare=False, mlp_epochs=100, label="force-latent-comparison"):
+        compare=False, mlp_epochs=100, label="force-latent-comparison", device="cpu",
+        timings=None, fixed_work=False):
     if compare and mlp_epochs < 1:
         raise ValueError("MLP candidate epochs must be positive")
     (preflight, phase2, records, sources, source0, meta0, view0, split0,
@@ -273,15 +295,18 @@ def run(preflight_path, manifest_path, data_root, package_root, output, *,
     for cell in phase2["cells"]:
         fold, width, seed = (cell[key] for key in ("outer_fold", "width", "seed"))
         exp = open_experiment(source0, view0, split0, fold)
-        encoder = _load_model(cell["checkpoints"]["reconstruction"], "reconstruction")
+        encoder = _load_model(cell["checkpoints"]["reconstruction"], "reconstruction", device=device)
         inner_ridge, inner_mlp, inner_pca = [], [], []
         row_ids = {}
         for i, inner in enumerate(exp.outer_fold.inner_folds):
             pair = exp.inner_data(i, noise_factor=0., noise_seed=42, with_behavior=True)
-            train, _, _ = _scoring_rows(pair.fit, view0, inner.fit_group_ids, encoder, columns)
-            validation, _, _ = _scoring_rows(pair.validation, view0, inner.validation_group_ids, encoder, columns)
+            train, _, _ = _scoring_rows(pair.fit, view0, inner.fit_group_ids, encoder, columns,
+                                        device=device)
+            validation, _, _ = _scoring_rows(pair.validation, view0, inner.validation_group_ids,
+                                             encoder, columns, device=device)
             _, scores, pca_r2, histories = _validate_mappers(
-                train, validation, alphas, seed=seed, mlp_epochs=mlp_epochs, weight_decays=weight_decays)
+                train, validation, alphas, seed=seed, mlp_epochs=mlp_epochs,
+                weight_decays=weight_decays, device=device, timings=timings)
             inner_ridge.append(scores)
             inner_pca.append(pca_r2)
             inner_mlp.append(histories)
@@ -297,7 +322,7 @@ def run(preflight_path, manifest_path, data_root, package_root, output, *,
             selected.update(mlp_epochs=int(epoch_index) + 1, mlp_weight_decay=weight_decays[decay_index])
         heldin = exp.refit_data(exp.lock_selection(selected), noise_seed=42, with_behavior=True)
         (neural, force, row_ids["outer_heldin"]), counts, _ = _scoring_rows(
-            heldin, view0, exp.outer_fold.fit_group_ids, encoder, columns)
+            heldin, view0, exp.outer_fold.fit_group_ids, encoder, columns, device=device)
         transform = fit_transform(force)
         latent = transform.transform(force)
         weight, bias = fit_ridge(neural, latent, alpha)
@@ -314,10 +339,13 @@ def run(preflight_path, manifest_path, data_root, package_root, output, *,
             "outer_holdout_access": False, "selection": "two inner validation folds",
         }
         if compare:
-            mapper, _ = fit_mlp(neural, latent, seed=seed, epochs=selected["mlp_epochs"],
-                                weight_decay=selected["mlp_weight_decay"])
+            refit_epochs = mlp_epochs if fixed_work else selected["mlp_epochs"]
+            mapper, _ = fit_mlp(neural, latent, seed=seed, epochs=refit_epochs,
+                                weight_decay=selected["mlp_weight_decay"], device=device,
+                                timings=timings)
             arrays.update(mapper, spike_log_rate=np.log(np.maximum(counts.mean(axis=0), 1e-6)))
             summary["mlp"] = {"selected_epochs": selected["mlp_epochs"],
+                              "refit_epochs": refit_epochs,
                               "selected_weight_decay": selected["mlp_weight_decay"],
                               "candidate_epochs": mlp_epochs, "candidate_weight_decays": weight_decays,
                               "inner_validation_r2": inner_mlp}
@@ -334,7 +362,15 @@ def run(preflight_path, manifest_path, data_root, package_root, output, *,
               "outer_holdout_access": False}
     (output / "manifest.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     if compare:
-        _score_comparison(prepared, sources, records, preflight, open_experiment, output, label)
+        score_timing = {}
+        if timings is not None:
+            _sync_device(device)
+            score_timing["_scoring_started"] = time.perf_counter()
+        _score_comparison(prepared, sources, records, preflight, open_experiment, output, label,
+                          device=device, timing=score_timing if timings is not None else None)
+        if timings is not None:
+            (output / "benchmark-timing.json").write_text(
+                json.dumps(score_timing, indent=2, allow_nan=False) + "\n")
     return result
 
 

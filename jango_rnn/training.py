@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import sys
+import time
 
 import numpy as np
 import torch
@@ -114,8 +115,16 @@ def _epoch(model, data, optimizer, arm, scaler=None, train=True):
     xs, ys = data
     rng = np.random.default_rng(19)
     model.train(train)
-    total, denom = 0., 0
+    device = next(model.parameters()).device
+    total = torch.zeros((), dtype=torch.float64, device=device) if device.type == "cuda" else 0.
+    denom = 0
     for x, lengths, mask, target in _batches(xs, ys, range(len(xs)), 32, train, rng):
+        x = x.to(device)
+        mask = mask.to(device)
+        if target is not None:
+            target = tuple(value.to(device) for value in target)
+        if scaler is not None:
+            scaler = tuple(value.to(device) for value in scaler)
         with torch.set_grad_enabled(train):
             pred = model(x, lengths)
             if arm == "reconstruction":
@@ -137,15 +146,24 @@ def _epoch(model, data, optimizer, arm, scaler=None, train=True):
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
         n = int(mask.sum()) if arm == "reconstruction" else int(target[1].sum())
-        total += float(loss.detach()) * n
+        if device.type == "cuda":
+            total += loss.detach().to(torch.float64) * n
+        else:
+            total += float(loss.detach()) * n
         denom += n
     if denom == 0:
         raise ValueError(f"{arm} role has no eligible observed rows")
-    return total / denom
+    return float(total.cpu()) / denom if device.type == "cuda" else total / denom
+
+
+def _sync_device(device):
+    device = torch.device(device)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
 
 
 def fit_model(train_blocks, validation_blocks, arm, width, seed, epochs=100,
-              rate_bias=False):
+              rate_bias=False, device="cpu"):
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     train = _tensors(train_blocks, arm == "behavior")
     val = _tensors(validation_blocks, arm == "behavior")
@@ -153,7 +171,8 @@ def fit_model(train_blocks, validation_blocks, arm, width, seed, epochs=100,
     poisson_offset = _poisson_factorial_offset(val) if arm == "reconstruction" else 0.0
     if arm == "behavior":
         _scale(val[1], "validation")
-    model = TrialRNN(train[0][0].shape[1], width, 85 if arm == "reconstruction" else 2)
+    device = torch.device(device)
+    model = TrialRNN(train[0][0].shape[1], width, 85 if arm == "reconstruction" else 2).to(device)
     if arm == "reconstruction" and rate_bias:
         _, bias = estimate_spike_rates(train_blocks)
         with torch.no_grad():
@@ -170,12 +189,12 @@ def fit_model(train_blocks, validation_blocks, arm, width, seed, epochs=100,
 
 
 def select_epoch_details(inner_pairs, arm, width, seed, candidate_epochs=100,
-                         rate_bias=False):
+                         rate_bias=False, device="cpu"):
     """Choose the earliest minimum mean validation-loss epoch over both folds."""
     histories = []
     for train_blocks, validation_blocks in inner_pairs:
         _, history, _ = fit_model(train_blocks, validation_blocks, arm, width, seed,
-                                  candidate_epochs, rate_bias=rate_bias)
+                                  candidate_epochs, rate_bias=rate_bias, device=device)
         if not np.isfinite(history).all():
             raise ValueError("validation history contains a nonfinite loss")
         histories.append(history)
@@ -185,19 +204,20 @@ def select_epoch_details(inner_pairs, arm, width, seed, candidate_epochs=100,
 
 
 def select_epoch(inner_pairs, arm, width, seed, candidate_epochs=100,
-                 rate_bias=False):
+                 rate_bias=False, device="cpu"):
     epoch, mean, _ = select_epoch_details(inner_pairs, arm, width, seed,
-                                          candidate_epochs, rate_bias)
+                                          candidate_epochs, rate_bias, device)
     return epoch, mean
 
 
 def refit_and_save(train_blocks, arm, width, seed, epochs, output, provenance,
-                   rate_bias=False):
+                   rate_bias=False, device="cpu"):
     """Refit on all outer held-in trials and persist Phase 3 inputs."""
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     train = _tensors(train_blocks, arm == "behavior")
     scaler = _scale(train[1], "refit") if arm == "behavior" else None
-    model = TrialRNN(train[0][0].shape[1], width, 85 if arm == "reconstruction" else 2)
+    device = torch.device(device)
+    model = TrialRNN(train[0][0].shape[1], width, 85 if arm == "reconstruction" else 2).to(device)
     spike_rates = spike_bias = None
     if arm == "reconstruction" and rate_bias:
         spike_rates, spike_bias = estimate_spike_rates(train_blocks)
@@ -208,7 +228,7 @@ def refit_and_save(train_blocks, arm, width, seed, epochs, output, provenance,
         _epoch(model, train, opt, arm, scaler, True)
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{arm}.pt"
-    torch.save(model.state_dict(), path)
+    torch.save({key: value.detach().cpu() for key, value in model.state_dict().items()}, path)
     return {**provenance, "arm": arm, "width": width, "seed": seed,
             "selected_epoch": epochs, "state": path.name,
             "rate_bias": bool(rate_bias),
@@ -257,7 +277,8 @@ def _load_day0(preflight_path, data_root, package_root):
 def fit_day0(preflight_path: Path, data_root: Path, package_root: Path, output: Path,
              outer_folds=(0, 1, 2), widths=WIDTHS, seeds=SEEDS,
              candidate_epochs=100, arms=("reconstruction", "behavior"),
-             reconstruction_rate_bias=False):
+             reconstruction_rate_bias=False, device="cpu", timing=None,
+             fixed_refit_epochs=None):
     """Nested Day-0 selection and outer held-in refits; holdouts stay closed."""
     payload, source, meta, view, manifest, columns, read_span, open_experiment = _load_day0(
         preflight_path, data_root, package_root)
@@ -286,22 +307,35 @@ def fit_day0(preflight_path: Path, data_root: Path, package_root: Path, output: 
                 cell = {"outer_fold": int(fold), "width": int(width), "seed": int(seed),
                         "selected_epochs": {}, "checkpoints": {}}
                 for arm in arms:
+                    _sync_device(device)
+                    fit_started = time.perf_counter()
                     epoch, mean_history, fold_histories = select_epoch_details(
                         inner_roles, arm, int(width), int(seed), candidate_epochs,
-                        rate_bias=(arm == "reconstruction" and reconstruction_rate_bias))
+                        rate_bias=(arm == "reconstruction" and reconstruction_rate_bias),
+                        device=device)
                     print(f"Selected epoch: outer={fold} width={width} seed={seed} arm={arm} epoch={epoch}/{candidate_epochs}", flush=True)
                     relpath = Path(f"fold-{fold:02d}") / f"width-{width}" / f"seed-{seed}" / f"{arm}.pt"
                     provenance = {"session_id": source.session_id,
                                   "manifest_id": manifest.manifest_id,
                                   "outer_fold": int(fold), "unit_ids": [payload["shared_unit_ids_day0_order"][i] for i in range(len(columns))]}
-                    details = refit_and_save(refit_blocks, arm, int(width), int(seed), epoch,
+                    refit_epochs = int(fixed_refit_epochs or epoch)
+                    details = refit_and_save(refit_blocks, arm, int(width), int(seed), refit_epochs,
                                              output / relpath.parent, provenance,
-                                             rate_bias=(arm == "reconstruction" and reconstruction_rate_bias))
+                                             rate_bias=(arm == "reconstruction" and reconstruction_rate_bias),
+                                             device=device)
                     # Ensure unique filename and retain selection diagnostics.
                     saved = output / relpath.parent / details["state"]
                     if saved != output / relpath:
                         saved.rename(output / relpath)
+                    _sync_device(device)
+                    if timing is not None:
+                        timing.append({"seconds": time.perf_counter() - fit_started,
+                                       "selection_epochs": int(candidate_epochs) * len(inner_roles),
+                                       "refit_epochs": refit_epochs, "arm": arm,
+                                       "outer_fold": int(fold), "width": int(width),
+                                       "seed": int(seed)})
                     cell["selected_epochs"][arm] = epoch
+                    cell.setdefault("refit_epochs", {})[arm] = refit_epochs
                     cell.setdefault("budget_limited", {})[arm] = epoch == candidate_epochs
                     cell["checkpoints"][arm] = {"path": relpath.as_posix(),
                         "model_dimensions": {"input": len(columns), "hidden_layers": [64, 32],

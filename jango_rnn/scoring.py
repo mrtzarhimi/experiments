@@ -252,7 +252,7 @@ def _trial_layout(view, group_ids):
     return spans, groups, lengths
 
 
-def _encode_flat(model, counts, lengths):
+def _encode_flat(model, counts, lengths, device="cpu"):
     offset, trials = 0, []
     for size in lengths:
         trial = torch.from_numpy(np.log1p(np.asarray(counts[offset:offset + size], dtype=np.float32)))
@@ -264,14 +264,14 @@ def _encode_flat(model, counts, lengths):
     for start in range(0, len(trials), 32):
         batch = trials[start:start + 32]
         lens = torch.tensor([len(t) for t in batch], dtype=torch.long)
-        padded = pad_sequence(batch, batch_first=True)
+        padded = pad_sequence(batch, batch_first=True).to(device)
         with torch.inference_mode():
             enc = model.encode(padded, lens)
         latent.extend(enc[i, :int(n)].cpu().numpy() for i, n in enumerate(lens))
     return np.concatenate(latent, axis=0)
 
 
-def _decode_flat(model, counts, lengths):
+def _decode_flat(model, counts, lengths, device="cpu"):
     offset, trials = 0, []
     for size in lengths:
         trials.append(torch.from_numpy(np.log1p(np.asarray(counts[offset:offset + size], dtype=np.float32))))
@@ -282,7 +282,7 @@ def _decode_flat(model, counts, lengths):
     for start in range(0, len(trials), 32):
         batch = trials[start:start + 32]
         lens = torch.tensor([len(t) for t in batch], dtype=torch.long)
-        padded = pad_sequence(batch, batch_first=True)
+        padded = pad_sequence(batch, batch_first=True).to(device)
         with torch.inference_mode():
             decoded = model(padded, lens)
         outputs.extend(decoded[i, :int(n)].cpu().numpy() for i, n in enumerate(lens))

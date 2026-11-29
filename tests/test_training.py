@@ -73,6 +73,19 @@ def test_checkpoint_state_reloads_and_emits_latents(tmp_path):
     assert latent.shape == (1, 3, 4)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_cuda_refit_checkpoint_loads_on_cpu(tmp_path):
+    from jango_rnn.training import refit_and_save
+
+    block = type("Block", (), {"counts": np.ones((3, 85), dtype=np.int64),
+                               "targets": None, "target_mask": None})()
+    entry = refit_and_save([block], "reconstruction", 4, 42, 1, tmp_path, {}, device="cuda")
+    state = torch.load(tmp_path / entry["state"], map_location="cpu", weights_only=True)
+    assert all(tensor.device.type == "cpu" for tensor in state.values())
+    restored = TrialRNN(85, 4, 85)
+    restored.load_state_dict(state)
+
+
 def test_spike_rate_estimate_uses_only_supplied_training_blocks_and_clamps_silence():
     blocks = [type("Block", (), {"counts": np.array([[0, 2], [0, 0]])})(),
               type("Block", (), {"counts": np.array([[0, 4]])})()]

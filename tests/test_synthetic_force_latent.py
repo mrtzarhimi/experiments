@@ -2,7 +2,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from jango_rnn.synthetic_force_latent import recording_paths, unpack_fixture
+from jango_rnn.synthetic_force_latent import recording_paths, resolve_device, unpack_fixture
 
 
 def test_fixture_requires_exact_synthetic_recordings(tmp_path):
@@ -19,3 +19,12 @@ def test_fixture_requires_exact_synthetic_recordings(tmp_path):
     with pytest.raises(ValueError, match="recordings"):
         unpack_fixture(archive, tmp_path / "invalid")
     assert not (tmp_path / "unexpected.mat").exists()
+
+
+def test_resolve_device_defaults_to_cpu_and_rejects_unavailable_cuda():
+    import torch
+
+    assert resolve_device("cpu") == torch.device("cpu")
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match="CUDA was requested but is unavailable"):
+            resolve_device("cuda")
